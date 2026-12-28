@@ -44,7 +44,11 @@ impl App {
     pub(crate) fn camera_view(&self) -> u16 {
         // diagnostic: `NFS_VIEW=<id>` (decimal: 10 CircleCam, 11 SplineCam, 20 DirectorsCam …) holds
         // the slot on that view, for screenshots of views outside the car's cycle
-        if let Some(v) = nfs_game::config::cfg().nfs_view.as_str().and_then(|v| v.parse::<u16>().ok()) {
+        // Quest pins the live driver to NFS_VIEW=1. Let the replay's own
+        // camera cycle take over once the race has moved to the panel.
+        if !self.quest_replay_panel()
+            && let Some(v) = nfs_game::config::cfg().nfs_view.as_str().and_then(|v| v.parse::<u16>().ok())
+        {
             return v;
         }
         if let Some(v) = self.replay_view() {

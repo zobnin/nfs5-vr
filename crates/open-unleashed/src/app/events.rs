@@ -2,7 +2,71 @@
 
 use crate::*;
 
+#[cfg(feature = "quest")]
+#[path = "quest.rs"]
+mod quest;
+#[cfg(feature = "quest")]
+#[path = "quest_controls.rs"]
+pub(super) mod quest_controls;
+#[cfg(feature = "quest")]
+#[path = "quest_cockpit.rs"]
+pub(super) mod quest_cockpit;
+#[cfg(feature = "quest")]
+#[path = "quest_display.rs"]
+mod quest_display;
+#[cfg(feature = "quest")]
+#[path = "quest_trace.rs"]
+pub(crate) mod quest_trace;
+
+// A replay frame on the headset must advance both the fixed-step simulation
+// and the fractional pose by the same amount. Keep the UI on real time.
+fn replay_interval(elapsed: Duration, speed: nfs_game::replay::Speed) -> Duration {
+    use nfs_game::replay::Speed;
+    match speed {
+        Speed::Quarter => elapsed / 4,
+        Speed::Half => elapsed / 2,
+        Speed::Normal => elapsed,
+        Speed::Double => elapsed.saturating_mul(2),
+    }
+}
+
+#[test]
+fn xr_replay_pose_advances_at_each_speed_without_repeating_a_tick() {
+    use nfs_game::replay::Speed;
+    for hz in [72, 80, 90, 120] {
+        let mut pending = Duration::ZERO;
+        let mut ticks = 0u64;
+        let mut expected = 0.0;
+        // Change rate with an unfinished tick. A frame can cross zero, one
+        // or several ticks. The renderer always blends the final pair.
+        for (speed, rate) in [(Speed::Normal, 1.), (Speed::Double, 2.), (Speed::Quarter, 0.25), (Speed::Half, 0.5)] {
+            let mut previous = Duration::ZERO;
+            for frame in 1..=hz + 5 {
+                let now = Duration::from_nanos(frame * 1_000_000_000 / hz);
+                let elapsed = now - previous;
+                previous = now;
+                expected += elapsed.as_secs_f64() * rate * TICKS_PER_SEC_F64;
+                pending += replay_interval(elapsed, speed);
+                while pending >= GAME_TICK {
+                    pending -= GAME_TICK;
+                    ticks += 1;
+                }
+                let pose = ticks as f64 + pending.as_secs_f64() / GAME_TICK.as_secs_f64();
+                assert!((pose - expected).abs() < 0.00002, "{hz} Hz {speed:?} frame {frame}");
+            }
+        }
+    }
+}
+
 impl App {
+    fn frame_interval(&self, now: Instant) -> Duration {
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        if let Some(delta) = self.renderer.as_ref().and_then(|r| r.quest_frame_interval()) {
+            return delta;
+        }
+        now - self.pace.last_frame
+    }
+
     /// The window's events while the start-up movies play: the player reads the keyboard ring for
     /// Esc (0x55FF60) and the mouse's buttons (0x5372A0(6)); nothing else is listening yet.
     fn intro_event(&mut self, event_loop: &LoopCtl, event: WindowEvent) {
@@ -839,6 +903,18 @@ impl ApplicationHandler for App {
                 if nfs_game::config::cfg().nfs_ff_test.is_set() {
                     self.gamepads.rumble_test_tick();
                 }
+                #[cfg(all(target_os = "android", feature = "quest"))]
+                let xr_paced = {
+                    let active = self.quest_poll(event_loop, true).is_some();
+                    if event_loop.exiting() { return; }
+                    if self.fe.menu.is_none() {
+                        if let Some(w) = &self.window { w.request_redraw(); }
+                        return;
+                    }
+                    active
+                };
+                #[cfg(not(all(target_os = "android", feature = "quest")))]
+                let xr_paced = false;
                 // the pad's keys are a standard pad's d-pad / left stick, A and B, whatever the
                 // bindings (`nfs_input::MenuNav`; PAD-MODERN, D44: they used to be the in-race
                 // fixed map's actions, so a bound trigger or button also moved the menu). The
@@ -949,9 +1025,9 @@ impl ApplicationHandler for App {
                 }
                 // the front end draws from `rebuild_scene` like everything else, so it keeps
                 // animating between key presses
-                self.pace_frame();
+                if !xr_paced { self.pace_frame(); }
                 let now = Instant::now();
-                self.frame_dt = (now - self.pace.last_frame).as_secs_f32();
+                self.frame_dt = self.frame_interval(now).as_secs_f32();
                 self.pace.last_frame = now;
                 self.draw_frame();
                 // a comm-state notice's back (0x509550, states 9…12)
@@ -968,6 +1044,18 @@ impl ApplicationHandler for App {
                 if self.gamepads.take_pad_hotplug() {
                     self.pad_layout_if_untouched();
                 }
+                #[cfg(feature = "quest")]
+                let mut recording = quest_trace::Recording::begin(self);
+                #[cfg(all(target_os = "android", feature = "quest"))]
+                let (xr_paced, xr_inactive) = {
+                    let focus = self.quest_poll(event_loop, false);
+                    if event_loop.exiting() { return; }
+                    (focus.is_some(), focus == Some(false))
+                };
+                #[cfg(not(all(target_os = "android", feature = "quest")))]
+                let (xr_paced, xr_inactive) = (false, false);
+                #[cfg(feature = "quest")]
+                if let Some(t) = &mut recording { t.after_poll(); }
                 // PAD-HANG: a force-feedback device connected after the race armed (a Bluetooth
                 // pad's discovery ends after the arm, or the player switches one on) is armed now
                 if self.gamepads.take_ff_hotplug() && super::force_feedback::ff_rearm_wanted(self.vehicle.is_some(), self.ff.as_ref(), self.gamepads.haptic_armed(), self.gamepads.haptic_device().is_some()) {
@@ -1025,9 +1113,12 @@ impl ApplicationHandler for App {
                 if nfs_game::config::cfg().nfs_ff_test.is_set() {
                     self.gamepads.rumble_test_tick();
                 }
-                self.pace_frame();
+                // xrWaitFrame already paces this session, even when SDL reports a hidden window.
+                if !xr_paced {
+                    self.pace_frame();
+                }
                 let now = Instant::now();
-                self.frame_dt = (now - self.pace.last_frame).as_secs_f32();
+                self.frame_dt = self.frame_interval(now).as_secs_f32();
                 // the replay pause freezes the frame as the pause menu does: `[0x606A98]` makes
                 // `RaceFrame` render only (0x415C69) and pauses the audio (0x4AB150 / 0x4AB200,
                 // 0x41581A…0x415849)
@@ -1036,7 +1127,7 @@ impl ApplicationHandler for App {
                 if self.hud_state.scripted_hud.pause && self.pause_ticks >= 64.0 {
                     self.end_scripted_pause(event_loop);
                 }
-                let halted = self.paused || self.replay.frozen;
+                let halted = self.paused || self.replay.frozen || xr_inactive;
                 if !self.paused {
                     self.pause_offset += self.pause_ticks;
                 }
@@ -1062,13 +1153,24 @@ impl ApplicationHandler for App {
                 // SFX loops.)*
                 self.sync_audio_pause();
                 self.billboard_key_frame();
-                self.pace.accumulator += now - self.pace.last_frame;
+                // The world and the tracked headset must describe the same display time.
+                // Preserve the fractional pose through a VR pause or tracking loss.
+                let xr_playback = xr_paced && self.playback_running()
+                    && !self.net.session.as_ref().is_some_and(|n| n.clocked());
+                if !(xr_paced && halted) {
+                    let elapsed = self.frame_interval(now);
+                    self.pace.accumulator += if xr_playback {
+                        replay_interval(elapsed, self.replay.speed)
+                    } else {
+                        elapsed
+                    };
+                }
                 self.pace.last_frame = now;
                 if self.pace.accumulator > Duration::from_millis(250) {
                     self.pace.accumulator = Duration::from_millis(250);
                 }
                 if halted {
-                    self.pace.accumulator = Duration::ZERO;
+                    if !xr_paced { self.pace.accumulator = Duration::ZERO; }
                     self.ff_stop_all();
                 }
                 // **An input-exchange race's frame driver** (0x415455…0x415495, 0x415BD4): the ticks that
@@ -1081,7 +1183,7 @@ impl ApplicationHandler for App {
                     let _ = self.net_exchange_gate();
                 }
                 let mut ran = 0;
-                while if exchange { !halted && ran < 16 && self.net_exchange_gate() } else { self.pace.accumulator >= GAME_TICK } {
+                while if exchange { !halted && ran < 16 && self.net_exchange_gate() } else { !halted && self.pace.accumulator >= GAME_TICK } {
                     ran += 1;
                     // a scripted pause (`NFS_HUD_KEYS`) taken inside a tick ends the frame's ticks,
                     // as the pause key between two frames does
@@ -1094,10 +1196,10 @@ impl ApplicationHandler for App {
                     } else {
                         self.pace.accumulator -= GAME_TICK;
                     }
-                    // replay.md §5.1: playback speed is tick *decimation* inside the catch-up
-                    // loop — never a `dt` scale. Every iteration still renders.
+                    // The original timing path decimates or doubles ticks. XR already
+                    // applied the speed above, including the sub-tick remainder.
                     let n = match &self.replay.stream {
-                        Some(r) if r.mode == nfs_game::replay::Mode::Playing => {
+                        Some(r) if !xr_playback && r.mode == nfs_game::replay::Mode::Playing => {
                             self.replay.speed.ticks_at(self.replay.loop_count)
                         }
                         _ => 1,
@@ -1132,7 +1234,9 @@ impl ApplicationHandler for App {
                 if self.race_frame_epilogue(event_loop) {
                     return;
                 }
-                self.draw_frame();
+                self.draw_frame_timed(#[cfg(feature = "quest")] recording.as_mut());
+                #[cfg(feature = "quest")]
+                if let Some(t) = recording { t.finish(self, ran as u32); }
             }
             _ => {}
         }

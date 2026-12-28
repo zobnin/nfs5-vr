@@ -26,9 +26,8 @@ const HEADLIGHT_DROP: f32 = -4.8;
 const HEADLIGHT_PITCH_DEG: f32 = -17.0;
 /// A sun direction with a horizontal part at most this long is the port's straight-down fallback (a sky with no sun of its own).
 const SUN_FLAT_EPS: f32 = 1e-3;
-/// ENHANCEMENT E13 [`App::light_shafts`]: the shafts fade out by this share of the screen beyond its edge, and take this warm
+/// ENHANCEMENT E13 [`App::light_shafts`]: the shafts take this warm
 /// sunlight tint, this much of it against the sky fog's colour. APPROXIMATION (enhancement content, by eye).
-const SHAFT_EDGE_FADE: f32 = 0.6;
 const SHAFT_WARM: [f32; 3] = [1.0, 0.86, 0.62];
 const SHAFT_WARM_SHARE: f32 = 0.7;
 const SHAFT_SKY_SHARE: f32 = 0.3;
@@ -142,32 +141,30 @@ impl App {
         }
     }
 
-    /// ENHANCEMENT E13: the sun's screen point for the light shafts — the same projection the sky pass
-    /// and the lens flare use (`sun_point_any`, 0x460306) — for the main race view of a track with a
-    /// sun by day. `None` at night, on a sunless track (the sky configuration without a sun: autobahn,
-    /// canyon, foothills, forest) and with the sun behind the eye. Strength fades with how far the
-    /// sun is beyond the screen edge (full inside, none 0.6 of the screen away). The renderer reads
-    /// it only with E13 and E7 on; where the sun is hidden the depth mask lets no ray through, so
-    /// the original's occlusion test (the lens probe) is not needed.
-    pub(super) fn light_shafts(&self, aspect: f32) -> Option<nfs_renderer::Shafts> {
+    /// Tracked eyes project the same disc as the sky pass. Do not reject a
+    /// sun outside the car camera's field of view before the player turns.
+    pub(super) fn light_shafts(&self, aspect: f32, sun: &[nfs_renderer::DrawItem]) -> Option<nfs_renderer::Shafts> {
         if self.vehicle.is_none() || self.track.is_night() {
             return None;
         }
         self.world.as_ref().filter(|w| w.sun_direction.x.abs() + w.sun_direction.z.abs() > SUN_FLAT_EPS)?;
-        let pt = self.sun_point_any(&self.render_camera(), aspect, SUN_VIEW_MAIN)?; // ENHANCEMENT E29: the drawn camera
-        if pt.depth <= 0.0 || pt.depth >= nfs_renderer::VIEW_FAR {
-            return None;
-        }
-        let uv = [pt.px / HUD_REF_W, pt.py / HUD_REF_H];
-        let over = (-uv[0]).max(uv[0] - 1.0).max(-uv[1]).max(uv[1] - 1.0).max(0.0);
-        let t = (1.0 - over / SHAFT_EDGE_FADE).clamp(0.0, 1.0);
-        let strength = nfs_math::smooth01(t);
-        if strength <= 0.0 {
-            return None;
-        }
+        let (uv, strength, centre) = if nfs_renderer::quest_active() {
+            ([0.5; 2], 1.0, Some(sun.first()?.transform.w_axis.truncate()))
+        } else {
+            let pt = self.sun_point_any(&self.render_camera(), aspect, SUN_VIEW_MAIN)?;
+            if pt.depth <= 0.0 || pt.depth >= nfs_renderer::VIEW_FAR {
+                return None;
+            }
+            let uv = [pt.px / HUD_REF_W, pt.py / HUD_REF_H];
+            let strength = nfs_renderer::Shafts::edge_fade(uv);
+            if strength <= 0.0 {
+                return None;
+            }
+            (uv, strength, None)
+        };
         // warm sunlight leaning toward the sky's fog colour
         let sky = self.scene.sky_fog.map_or([1.0; 3], |f| f.colour);
         let tint = [0, 1, 2].map(|i| SHAFT_WARM[i] * SHAFT_WARM_SHARE + sky[i] * SHAFT_SKY_SHARE);
-        Some(nfs_renderer::Shafts { uv, strength, tint })
+        Some(nfs_renderer::Shafts { uv, centre, strength, tint })
     }
 }

@@ -1095,6 +1095,7 @@ impl App {
                 // model, the body and the open-car test were built from: a playback restores them with the block
                 cabrio_down: Some(self.race_roof()),
                 passenger: Some(self.race_passenger()),
+                aids: Some(nfs_game::replay::DriverAids { traction: self.mission.as_ref().is_some_and(|m| m.index == 0xE), abs: false }),
                 // the mission's launch words (0x4EC040), the block's copy a playback runs the HUD from
                 mission: self.mission.as_ref().map(|m| nfs_game::replay::mission_words(&m.mission)),
                 // the player's own record when the catalogue's of its id is another (a mod car): the block
@@ -1404,7 +1405,12 @@ impl App {
         // `.TRACTION` for the player's car: set only in Factory Driver mission 0xE
         // (0x4EB9D2…0x4EB9D7 → 0x4EEFDB…0x4EEFF1); `Car.Traction` itself is overwritten by the
         // per-car routine's later entry (`physics.md` §5.4)
-        vehicle.tcs = self.mission.as_ref().is_some_and(|m| m.index == 0xE);
+        if let Some(aids) = self.replay.setup.aids.filter(|_| self.playback_running()) {
+            vehicle.tcs = aids.traction;
+            vehicle.abs = aids.abs;
+        } else {
+            vehicle.tcs = self.mission.as_ref().is_some_and(|m| m.index == 0xE);
+        }
         // **The damage the car brings with it.** `Car_raceInit` 0x41083A copies ten dwords from
         // `carInfo+0xC8 … +0xEC` into `car+0x4E4`, the per-zone body damage, and 0x41085F copies
         // twenty more from `carInfo+0x78 … +0xC4` into each installed part's `+0x164`. The port had

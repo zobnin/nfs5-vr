@@ -220,6 +220,10 @@ impl App {
             Some((b, m)) => (b.trim(), m.trim_end_matches(')').trim()),
             None => (name, ""),
         };
+        #[cfg(feature = "quest")]
+        if let Some((rows, at)) = self.quest_display_rows(base) {
+            return Some((rows.into_iter().map(ListRow::Text).collect(), Some(at)));
+        }
         let m = self.fe.menu.as_ref()?;
         let num = |lo: i64, hi: i64, cur: i64| {
             let rows = (lo..=hi).map(|v| ListRow::Text(v.to_string())).collect();
@@ -436,6 +440,7 @@ impl App {
             // `Graphics.Resolutions` — real modes now ([`App::resolution_list`]), formatted the
             // same way 0x4BC710 does, `"%d x %d x %d"` (0x5D7574). §4.104.
             "Graphics.Resolutions" => {
+                // The OpenXR swapchain is independent of the monitor and Android surface.
                 let modes = self.resolution_list();
                 let rows = modes.iter().map(|(w, h, d)| ListRow::Text(format!("{w} x {h} x {d}"))).collect();
                 let sel = self.fe.resolution_sel.min(modes.len().saturating_sub(1));
@@ -635,6 +640,15 @@ impl App {
             Some(c) if name == "Tournament.EventType" => c.event_type_rows(),
             _ => options,
         };
+        // Keep the highest source detail in VR even for existing low-end
+        // profiles. Leave their saved preferences alone for flat play.
+        #[cfg(feature = "quest")]
+        if nfs_renderer::quest_active() && name == choice::GRAPHICS_LENS_FLARE {
+            return Some((usize::from(self.quest_flare()), options));
+        }
+        if nfs_renderer::quest_active() && quest_max_detail(name) {
+            return Some((options.len() - 1, options));
+        }
         // diagnostic: `NFS_CHOICE=Graphics.CarChrome=2,Display.RearView=1` overrides a choice for
         // a `--screenshot` run, where no front end sets it
         if let Some(over) = nfs_game::config::cfg().nfs_choice.as_str()
@@ -737,6 +751,9 @@ impl App {
             // the race HUD's option block `cfg2` is the profile's `XXhud2XX.hud` — a copy of the
             // shipped `nfs5-2.hud`'s record for the layout — and it, not `fe.txt`, is where a
             // profile that never changed a Display option has them (HM, [`hud_cfg2_default`])
+            // Defaults for new VR profiles. Keep changes made on the settings
+            // screen, including a player's preference for a manual transmission.
+            None if name == "Car.Transmission" && nfs_renderer::quest_active() => 1,
             None if !self.fe0 && low_end() && let Some(v) = low_end_default(name) => v,
             None => {
                 // a `fe = 0` launch (`App::fe0`) has no dump, the block is cleared and holds only the keys
@@ -1289,4 +1306,23 @@ fn low_end_default(name: &str) -> Option<usize> {
         "Graphics.SkyRendering" => 1, // 1511 «средне»
         _ => return None,
     })
+}
+
+fn quest_max_detail(name: &str) -> bool {
+    matches!(name,
+        "Graphics.CarDetail" | "Graphics.TextureDetail" | "Graphics.ViewDistance" |
+        "Graphics.CarChrome" | "Graphics.Reflections" | "Graphics.SkyRendering" |
+        "Graphics.SpecialFX" | "Graphics.DetailedShadows" | "Graphics.TexturedDamage" |
+        "Graphics.ShadowMapping" | "Graphics.Headlights")
+}
+
+#[test]
+fn quest_detail_choices() {
+    for (name, level) in [("Graphics.CarDetail", 4), ("Graphics.TextureDetail", 4), ("Graphics.ViewDistance", 3)] {
+        assert!(quest_max_detail(name));
+        assert_eq!(CHOICE_ACCESSORS.iter().find(|e| e.0 == name).unwrap().2.len() - 1, level);
+    }
+    assert!(!quest_max_detail("Graphics.LensFlare"));
+    assert!(!quest_max_detail("Car.Transmission"));
+    assert!(!quest_max_detail("Display.RearView"));
 }

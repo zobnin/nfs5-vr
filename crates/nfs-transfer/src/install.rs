@@ -15,20 +15,26 @@ pub fn staging_dir(dest: &Path) -> PathBuf {
 
 /// What a swap that died half-way (a crash, a power cut) left in `dest`: an old entry set aside as `<name>.old-xxxxxxxx` goes back
 /// when nothing took its place, and is deleted when something did.
-fn settle_aside(dest: &Path) {
-    for e in std::fs::read_dir(dest).into_iter().flatten().flatten() {
+pub(crate) fn settle_aside(dest: &Path) -> Result<()> {
+    use crate::dataset::{OPTIONAL_ROOT_FILES, TOP_DIRS};
+
+    for entry in std::fs::read_dir(dest)? {
+        let e = entry?;
         let Ok(name) = e.file_name().into_string() else { continue };
         let Some((base, tag)) = name.rsplit_once(".old-") else { continue };
-        if base.is_empty() || tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !(TOP_DIRS.contains(&base) || OPTIONAL_ROOT_FILES.contains(&base))
+            || tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             continue;
         }
         let target = dest.join(base);
-        if target.exists() {
+        if target.try_exists()? {
             remove_any(&e.path());
         } else {
-            let _ = std::fs::rename(e.path(), target);
+            std::fs::rename(e.path(), target)?;
         }
     }
+    Ok(())
 }
 
 fn remove_any(p: &Path) {
@@ -63,7 +69,7 @@ fn check(report: &Report, what: &str) -> Result<()> {
     }
 }
 
-/// Writes every file of `src` below `staging`. Progress counts bytes written. `staging` must not exist yet or be empty.
+/// Writes every file of `src` below `staging`. Progress counts bytes written. None of the destination files may already be present.
 pub(crate) fn copy_to_staging(src: &dyn Source, staging: &Path, meter: &mut Meter<'_>, cancel: &CancelToken) -> Result<()> {
     let mut buf = vec![0u8; 1 << 20];
     for f in src.files() {
@@ -111,7 +117,12 @@ fn copy_one(src: &dyn Source, f: &SourceFile, staging: &Path, buf: &mut [u8], me
 /// Validates the staged tree and moves it into `dest`: every top-level entry of the staging folder replaces the
 /// same-named entry of `dest` (the old one is set aside and deleted only after all of them are in place; on a failure the
 /// old ones come back). Other things in `dest` (the player's own files, an HD pack) are left alone. Removes the staging folder.
-pub(crate) fn finish_install(staging: &Path, dest: &Path, meter: &mut Meter<'_>, cancel: &CancelToken) -> Result<Report> {
+pub(crate) fn finish_install(staging: &Path, dest: &Path, extra: Option<&DirSource>, meter: &mut Meter<'_>, cancel: &CancelToken) -> Result<Report> {
+    if let Some(extra) = extra.filter(|s| !s.files().is_empty()) {
+        // A partial transfer must not be able to pass validation using old files.
+        check(&validate(&DirSource::scan_root(staging)?), "the received data is not complete")?;
+        copy_to_staging(extra, staging, meter, cancel)?;
+    }
     meter.phase(Phase::Verifying, 0, 0);
     let staged = DirSource::scan(staging)?;
     let report = validate(&staged);
@@ -136,7 +147,7 @@ fn swap_in(staging: &Path, dest: &Path) -> Result<()> {
     if !dest.is_dir() {
         return Err(Error::Invalid(format!("{} exists and is not a folder", dest.display())));
     }
-    settle_aside(dest);
+    settle_aside(dest)?;
     let tag = format!("{:08x}", crate::random_u64() as u32);
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new(); // (old entry set aside, its place)
     let mut placed: Vec<PathBuf> = Vec::new();
@@ -181,7 +192,7 @@ pub fn import(src: &dyn Source, dest: &Path, progress: ProgressFn<'_>, cancel: &
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
     let mut meter = Meter::new(progress, Phase::Copying, src.files().len(), src.total_bytes());
-    let r = copy_to_staging(src, &staging, &mut meter, cancel).and_then(|()| finish_install(&staging, dest, &mut meter, cancel));
+    let r = copy_to_staging(src, &staging, &mut meter, cancel).and_then(|()| finish_install(&staging, dest, None, &mut meter, cancel));
     if r.is_err() {
         let _ = std::fs::remove_dir_all(&staging);
     }
@@ -229,6 +240,119 @@ pub(crate) mod tests {
         p
     }
 
+    fn install_and_disc(temp: &Path) -> (PathBuf, PathBuf) {
+        let installed = temp.join("pc");
+        let cd = temp.join("disc");
+        write_min_set(&installed, 1);
+        std::fs::remove_dir_all(installed.join("FEData/Movies")).unwrap();
+        std::fs::write(installed.join("version.txt"), b"3.5").unwrap();
+        write_min_set(&cd, 0);
+        let files = DirSource::scan_root(&cd).unwrap().files().iter()
+            .map(|f| (f.path.clone(), std::fs::read(cd.join(&f.path)).unwrap())).collect::<Vec<_>>();
+        let items = files.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<Vec<_>>();
+        let image = temp.join("retail.iso");
+        std::fs::write(&image, crate::iso::tests::make_iso(&items, true)).unwrap();
+        (installed, image)
+    }
+
+    #[test]
+    fn installed_files_cannot_mask_a_broken_transfer_or_replace_the_game_on_cancel() {
+        let tmp = scratch("failed-supplement");
+        let dest = tmp.join("game");
+        let stage = staging_dir(&dest);
+        write_min_set(&dest, 1);
+        write_min_set(&stage, 0);
+        std::fs::write(stage.join("version.txt"), b"new").unwrap();
+        std::fs::remove_file(stage.join("GameData/Track/alps.crp")).unwrap();
+        let mut progress = |_: &crate::Progress| {};
+        let mut meter = Meter::new(&mut progress, Phase::Copying, 0, 0);
+        let cancel = CancelToken::new();
+        let attempt = || {
+            let incoming = DirSource::scan_root(&stage).unwrap();
+            DirSource::supplement(&dest, incoming.files().iter().map(|f| f.path.as_str())).unwrap()
+        };
+        assert!(matches!(finish_install(&stage, &dest, Some(&attempt()), &mut meter, &cancel), Err(Error::Invalid(_))));
+        assert!(!stage.join("GameData/Track/alps.crp").exists());
+        write_min_set(&stage, 0);
+        std::fs::write(stage.join("version.txt"), b"new").unwrap();
+        cancel.cancel();
+        assert!(matches!(finish_install(&stage, &dest, Some(&attempt()), &mut meter, &cancel), Err(Error::Cancelled)));
+        assert_eq!(std::fs::read(dest.join("version.txt")).unwrap(), b"3.2");
+        assert!(dest.join("GameData/Track/extra0.bin").exists());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn disc_repairs_only_broken_samples_and_preserves_the_rest() {
+        use crate::dataset::{open_any, with_installed};
+        let temp = scratch("repair");
+        let (installed, image) = install_and_disc(&temp);
+
+        let extra = installed.join("GameData/Track/extra0.bin");
+        let original = std::fs::read(&extra).unwrap();
+        let locale = installed.join("FEData/Locale/festrings.loc");
+        let mut translation = std::fs::read(&locale).unwrap();
+        translation.extend_from_slice(b"translation");
+        std::fs::write(&locale, &translation).unwrap();
+        // Simulate a crash after moving FEData aside but before installing its replacement.
+        std::fs::rename(installed.join("FEData"), installed.join("FEData.old-0123abcd")).unwrap();
+        let missing = installed.join("GameData/Track/alps.edg");
+        std::fs::remove_file(&missing).unwrap();
+        let invalid = installed.join("GameData/CarModel/carcmn.fsh");
+        std::fs::write(&invalid, vec![0; 2000]).unwrap();
+        let broken = installed.join("GameData/Render/common.fsh");
+        std::fs::write(&broken, b"oops").unwrap();
+        let src = with_installed(open_any(&image).unwrap(), &installed).unwrap();
+        let cancel = CancelToken::new();
+        assert!(matches!(import(&*src, &installed, &mut |_| cancel.cancel(), &cancel), Err(Error::Cancelled)));
+        assert_eq!(std::fs::read(&broken).unwrap(), b"oops");
+        assert_eq!(std::fs::read(&extra).unwrap(), original);
+        import(&*src, &installed, &mut |_| {}, &CancelToken::new()).unwrap();
+        assert_eq!(std::fs::metadata(&broken).unwrap().len(), 2000);
+        assert!(std::fs::read(&invalid).unwrap().starts_with(b"SHPI"));
+        assert!(missing.is_file());
+        assert_eq!(std::fs::read(&extra).unwrap(), original);
+        assert_eq!(std::fs::read(&locale).unwrap(), translation);
+        assert_eq!(std::fs::read(installed.join("version.txt")).unwrap(), b"3.5");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn incomplete_inventory_cannot_replace_installed_directories() {
+        use crate::dataset::{open_any, with_installed};
+        let temp = scratch("incomplete-inventory");
+        let (installed, image) = install_and_disc(&temp);
+        let extra = installed.join("GameData/Track").join("extra/".repeat(12)).join("mod.bin");
+        std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        std::fs::write(&extra, b"saved").unwrap();
+        assert!(with_installed(open_any(&image).unwrap(), &installed).is_err());
+        assert_eq!(std::fs::read(extra).unwrap(), b"saved");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn original_disc_completes_installed_game_in_either_order() {
+        use crate::dataset::{open_any, with_installed};
+        let temp = scratch("supplement");
+        let (installed, image) = install_and_disc(&temp);
+        for (i, order) in [[&installed, &image], [&image, &installed]].into_iter().enumerate() {
+            let dest = temp.join(format!("game-{i}"));
+            for file in order {
+                let src = with_installed(open_any(file).unwrap(), &dest).unwrap();
+                import(&*src, &dest, &mut |_| {}, &CancelToken::new()).unwrap();
+            }
+            assert_eq!(std::fs::read(dest.join("version.txt")).unwrap(), b"3.5");
+            assert!(dest.join("FEData/Movies/ch1.mad").is_file());
+            assert!(dest.join("GameData/Track/extra0.bin").is_file());
+            let empty = temp.join("empty");
+            std::fs::create_dir_all(&empty).unwrap();
+            let bad = with_installed(open_any(&empty).unwrap(), &dest).unwrap();
+            assert!(import(&*bad, &dest, &mut |_| {}, &CancelToken::new()).is_err());
+            assert!(dest.join("FEData/Movies/ch1.mad").is_file());
+        }
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     #[test]
     fn a_folder_with_a_prefix_imports_and_replaces_in_place() {
         let tmp = scratch("imp");
@@ -262,10 +386,11 @@ pub(crate) mod tests {
         std::fs::create_dir_all(tmp.join("FEData")).unwrap();
         std::fs::create_dir_all(tmp.join("FEData.old-0123abcd")).unwrap();
         std::fs::write(tmp.join("notes.old-mine"), b"keep").unwrap();
-        settle_aside(&tmp);
+        std::fs::write(tmp.join("notes.old-0123abcd"), b"keep").unwrap();
+        settle_aside(&tmp).unwrap();
         let mut left: Vec<String> = std::fs::read_dir(&tmp).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["FEData", "GameData", "notes.old-mine"]);
+        assert_eq!(left, ["FEData", "GameData", "notes.old-0123abcd", "notes.old-mine"]);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

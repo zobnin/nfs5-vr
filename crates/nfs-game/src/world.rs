@@ -272,7 +272,7 @@ enum UvTarget {
 struct UvPlan {
     shape: Option<(usize, usize)>,
     targets: Vec<(UvTarget, u32, i32)>,
-    applied: Option<u32>,
+    applied: Option<f32>,
 }
 
 /// The instance items [`TrackWorld::upload`] builds in its phases (breakables, smackables, the
@@ -311,10 +311,8 @@ impl DecalPiece {
         Self { positions, lo, hi }
     }
 
-    /// Whether the box, through `m` (mesh to headlight frame), can hold a point 0x452910 weighs above 0: rows
-    /// `fistp(z·1.28)` 1…126 (z from 0.39 to 98.83), columns `fistp(x·3.62)` −62…62 (|x| under 17.27), and
-    /// `|fistp(y·32)|` under the brightest byte 255 (|y| under 7.98). A conservative test: a box that passes may
-    /// still have no lit vertex.
+    /// Test the mesh box against the headlight volume. Include the linear filter's
+    /// footprint up to the black border (rows 0 and 127, columns ±63).
     fn reachable(&self, m: &glam::Mat4) -> bool {
         if self.positions.is_empty() {
             return false;
@@ -326,7 +324,36 @@ impl DecalPiece {
             lo = lo.min(p);
             hi = hi.max(p);
         }
-        hi.z >= 0.39 && lo.z <= 98.83 && hi.x >= -17.27 && lo.x <= 17.27 && hi.y >= -7.98 && lo.y <= 7.98
+        hi.z >= 0.0 && lo.z <= 127.0 / 1.28 && hi.x >= -63.0 / 3.62 && lo.x <= 63.0 / 3.62 && hi.y >= -8.0 && lo.y <= 8.0
+    }
+
+    fn receives_decal(&self, m: &glam::Mat4, map: &[u8], smooth: bool) -> bool {
+        // On Quest the fragment shader tests each point of the surface. A
+        // corner entering the beam must never switch the entire piece on.
+        self.reachable(m) && (smooth || self.positions.iter().any(|&p| head_weight_lit(m.transform_point3(p), map)))
+    }
+}
+
+#[test]
+fn quest_beam_can_cross_a_face_with_all_four_corners_dark() {
+    let mut map = vec![0; 128 * 128];
+    map[64 * 128 + 64] = 255;
+    let centre = Vec3::new(0.0, 0.0, 50.0);
+    let lo = centre - Vec3::new(4.0, 0.0, 4.0);
+    let hi = centre + Vec3::new(4.0, 0.0, 4.0);
+    let piece = DecalPiece {
+        positions: Box::new([lo, Vec3::new(hi.x, 0.0, lo.z), hi, Vec3::new(lo.x, 0.0, hi.z)]),
+        lo,
+        hi,
+    };
+    assert!(head_weight_lit(centre, &map));
+    assert!(!piece.receives_decal(&Mat4::IDENTITY, &map, false));
+    assert!(piece.receives_decal(&Mat4::IDENTITY, &map, true));
+    let corner_lit = Mat4::from_translation(centre - lo);
+    assert!(piece.receives_decal(&corner_lit, &map, false));
+    assert!(piece.receives_decal(&corner_lit, &map, true));
+    for offset in [30.0 * Vec3::X, 9.0 * Vec3::Y, -60.0 * Vec3::Z, 60.0 * Vec3::Z] {
+        assert!(!piece.receives_decal(&Mat4::from_translation(offset), &map, true));
     }
 }
 
@@ -1740,12 +1767,17 @@ impl TrackWorld {
     /// port has no such pointer and uses phase 0 for every one — every flag on one material wobbles
     /// in lockstep.
     pub fn animate_uv(&mut self, ticks128: u32) {
+        self.animate_uv_at(ticks128 as f32);
+    }
+
+    /// Sample at the time of the interpolated pose, in 128 Hz timer units.
+    pub fn animate_uv_at(&mut self, ticks: f32) {
         if self.uv_animate.is_empty() {
             return;
         }
         // the offsets are a function of the reading alone and nothing else writes them: the same
         // reading again (several frames within one game tick) rewrites what is already there
-        if self.uv_plan.applied == Some(ticks128) {
+        if self.uv_plan.applied == Some(ticks) {
             return;
         }
         // the items the animation touches, found once (the lists are not changed after the build):
@@ -1769,7 +1801,6 @@ impl TrackWorld {
             }
             self.uv_plan = UvPlan { shape: Some(shape), targets, applied: None };
         }
-        let ticks = ticks128 as f32;
         for &(target, mode, rate) in &self.uv_plan.targets {
             let it = match target {
                 UvTarget::Item(k) => &mut self.items[k],
@@ -1789,7 +1820,7 @@ impl TrackWorld {
                 _ => [0.0, 0.0],
             };
         }
-        self.uv_plan.applied = Some(ticks128);
+        self.uv_plan.applied = Some(ticks);
     }
 
     /// ENHANCEMENT E9 (SHADOWFIX): the sun shadows' casters the view walk left out — scenery within `reach` metres of
@@ -2018,24 +2049,23 @@ impl TrackWorld {
     /// 0x453CA0's gate `[0x61C16C]`, per piece: `LayerVertexLight` (slot 0, 0x453110, and `_Ambient`) clears it on
     /// entry (0x45315E / 0x453617) and sets it when one vertex of the piece gets a positive weight from 0x452910
     /// (0x453294 / 0x453406); `LayerUVLight` then lays the decal over the **whole** piece, or not at all (0x453CCB).
-    /// A decal item of the lists gets `uv_piece` when one of its vertices is lit, loses `uv_lit` when none is;
-    /// an item whose vertices were not kept keeps the per-vertex stand-in. The piece's box goes through the
-    /// frame first: a box the projector cannot reach (rows 1…126, columns −62…62, `|y|` under 8) is skipped
-    /// without a vertex being looked at, so only the few pieces in front of the car are walked.
+    /// Desktop keeps that gate, falling back to vertex weights for meshes without retained vertices.
+    /// Quest only rejects boxes outside the projector. Its shader fades the projection per fragment
+    /// using the same night map, independent of where the meshes meet.
     fn gate_decals(&self, lists: &mut TrackLists) {
         let Some(frame) = self.decal_frame else { return };
         if self.head_map.len() < 128 * 128 {
             return;
         }
+        let smooth = nfs_renderer::quest_active();
         let gate = |it: &mut DrawItem| {
             if !it.uv_lit {
                 return;
             }
             let Some(piece) = self.decal_pieces.get(&it.mesh) else { return };
             let m = frame * it.transform;
-            let lit = piece.reachable(&m) && piece.positions.iter().any(|&p| head_weight_lit(m.transform_point3(p), &self.head_map));
-            it.uv_piece = lit;
-            it.uv_lit = lit;
+            it.uv_lit = piece.receives_decal(&m, &self.head_map, smooth);
+            it.uv_piece = it.uv_lit && !smooth;
         };
         lists.near.iter_mut().for_each(|(_, it)| gate(it));
         lists.far.iter_mut().for_each(|(_, it)| gate(it));
@@ -2138,6 +2168,11 @@ impl TrackWorld {
     /// `rec+8` branch), the next update 0x476810 tears the pieces down (0x476710) and nothing of
     /// the prop is drawn again; its answer stays 0, so cars pass.
     pub fn break_props(&mut self, tick: u32) {
+        self.break_props_at(tick as f32);
+    }
+
+    /// Only the drawing of the pieces is interpolated. Impacts keep their simulation tick.
+    pub fn break_props_at(&mut self, tick: f32) {
         for (bi, b) in self.broken.iter_mut().enumerate() {
             if let BreakState::Whole = b.state
                 && let Some((start, velocity)) = self.props.get(b.prop).and_then(|p| p.breakable.as_ref()).and_then(|x| x.started.get())
@@ -2166,7 +2201,7 @@ impl TrackWorld {
                     b.lead = None;
                     continue;
                 }
-                let ticks = tick.saturating_sub(start);
+                let ticks = (tick - start as f32).max(0.0);
                 b.pieces.clear();
                 let mut lead = true;
                 for (k, pl) in b.players.iter().enumerate() {

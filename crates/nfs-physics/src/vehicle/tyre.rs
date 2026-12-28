@@ -69,7 +69,11 @@ impl Vehicle {
         if (opposing && d.abs() > lim0) || (handbrake && !front && vz.abs() > 0.5) {
             let lock = if handbrake {
                 true
-            } else if 2.0 * (16.0 - lim0) < vz || brake_byte < 0xEC || (vz.abs() < 5.0 && !rear_spin) {
+            } else if self.abs {
+                // 0x4A2308, 0x4A23CC: clamp before the pulse. Below 25 m/s ABS
+                // takes Slide every fourth game tick, even when reversing.
+                vz < 25.0 && self.game_tick.is_multiple_of(4)
+            } else if 2.0 * (16.0 - f64::from(lim0)) < f64::from(vz) || brake_byte < 0xEC || (vz.abs() < 5.0 && !rear_spin) {
                 false
             } else if !ai {
                 true
@@ -77,6 +81,9 @@ impl Vehicle {
                 // 0x4A2373: the whole word against 1
                 w.zone <= 1 && class != 2
             };
+            if !lock || (self.abs && !handbrake) {
+                d = tyre_demand_clamp(d, lim0);
+            }
             if lock {
                 // §4 Slide: kinetic friction opposing the slip velocity, no back-rotation (original)
                 let (a, b) = (u.abs(), v.abs());
@@ -104,7 +111,6 @@ impl Vehicle {
                 w.demand = d;
                 return;
             }
-            d = tyre_demand_clamp(d, lim0);
         }
         w.demand = d;
         // §2.4 lateral force from the slip angle (1/256 turn). Extended precision (control word 0x27F, 53-bit mantissa), read at

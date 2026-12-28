@@ -23,6 +23,72 @@ pub(crate) struct RenderOptions {
     pub(crate) dusk_lamps: bool,
 }
 
+// The reverse Foothills file starts with a zero through slice 185. The original
+// 50 m minimum makes the entire last straight appear one piece at a time in VR.
+// Extend the closest usable band across an empty interval before applying E5.
+fn track_draw_distance(keys: &nfs_formats::key::DrawKeys, slice: usize, detail: f32, quest: bool) -> f32 {
+    if !quest {
+        return keys.far_distance(slice, detail);
+    }
+    let distance = keys.value_at(slice);
+    let distance = if distance.is_finite() && distance > 0.0 {
+        distance
+    } else {
+        keys.keys.iter()
+            .filter(|k| k.slice >= 0 && k.distance.is_finite() && k.distance > 0.0)
+            .min_by_key(|k| slice.abs_diff(k.slice as usize))
+            .map_or(600.0, |k| k.distance)
+    };
+    distance.max(50.0)
+}
+
+#[test]
+fn quest_extends_the_reverse_foothills_finish_without_changing_other_bands() {
+    use nfs_formats::key::{DrawKey, DrawKeys};
+    let mut keys = DrawKeys { keys: vec![
+        DrawKey { slice: 0, distance: 0.0 },
+        DrawKey { slice: 186, distance: 376.3975 },
+        DrawKey { slice: 278, distance: 406.21118 },
+    ] };
+    for slice in [0, 104, 185, 186, 277] {
+        assert_eq!(track_draw_distance(&keys, slice, 0.5, true), 376.3975);
+    }
+    assert_eq!(track_draw_distance(&keys, 278, 1.0, true), 406.21118);
+    assert_eq!(track_draw_distance(&keys, 185, 1.0, false), 50.0);
+    assert_eq!(track_draw_distance(&keys, 186, 0.5, false), 376.3975 * 0.5);
+    keys.keys.truncate(1);
+    assert_eq!(track_draw_distance(&keys, 104, 1.0, true), 600.0);
+    keys.keys[0].distance = 80.0;
+    assert_eq!(track_draw_distance(&keys, 104, 1.0, true), 80.0);
+}
+
+fn interpolated_tick(tick: u64, alpha: f32) -> f32 {
+    (tick as f32 - 1.0 + alpha).clamp(0.0, tick as f32)
+}
+
+#[test]
+fn continuous_visual_time_across_refresh_rates() {
+    assert_eq!(interpolated_tick(0, 0.5), 0.0);
+    for hz in [72, 80, 90, 120] {
+        let mut pending = std::time::Duration::ZERO;
+        let mut ticks = 0;
+        let mut last = 0;
+        for frame in 1..=hz {
+            let ns = frame * 1_000_000_000u64 / hz;
+            pending += std::time::Duration::from_nanos(ns - last);
+            last = ns;
+            while pending >= GAME_TICK {
+                pending -= GAME_TICK;
+                ticks += 1;
+            }
+            let drawn = interpolated_tick(ticks, pending.as_secs_f32() / GAME_TICK.as_secs_f32());
+            let expected = (frame as f32 * TICKS_PER_SEC_F32 / hz as f32 - 1.0).max(0.0);
+            assert!((drawn - expected).abs() < 1e-5);
+        }
+        assert_eq!(ticks, 64);
+    }
+}
+
 impl RenderOptions {
     pub(crate) fn read(app: &App) -> Self {
         RenderOptions {
@@ -126,7 +192,8 @@ impl App {
             counts,
             // **0x465D80(0)**: the car the model's "followed car" arms follow (`None` = the local car)
             followed: self.followed_seat(),
-            own_view: self.camera_view(),
+            // The free camera can leave the cockpit. Draw the complete player car.
+            own_view: if nfs_renderer::quest_active() && self.photo.active { 2 } else { self.camera_view() },
             replaying: self.replay_view().is_some(),
             // the indicators' phase: `TIMER_getTicks() / (ticksPerSecond/2)` odd (0x4393C8…0x4393D8), `lamp_slots`
             blink: (self.tick / BLINK_TICKS) % 2 == 1,
@@ -151,7 +218,9 @@ impl App {
             lod_view,
             dusk_lamps: p.opts.dusk_lamps,
             mirror: self.mirror,
-            looking: self.input.held(Action::RearView) && self.vehicle.is_some(),
+            // Use the game's free-look pass in VR. The untracked driver's
+            // forearm would otherwise cover the dashboard as the wheel turns.
+            looking: self.quest_in_car() || (self.input.held(Action::RearView) && self.vehicle.is_some()),
             // every car drops a blob shadow on the ground under it (0x43B820), off `car+0x330` and cut
             // to `car+0x3A8…` like every car's (0x43B220)
             shadow_material: self.draws.shadow_draw.map(|(_, m)| m),
@@ -521,7 +590,7 @@ impl App {
         // while a replay plays with the main slot zoomed in (`replay_zoom`: `[0x627ED8]` under the
         // dll's cell, 0x44F1A9…0x44F1BC)
         let factor = if self.replay_zoom() == Some(true) { 1.0 } else { self.detail };
-        self.draw_distance = keys.far_distance(cam_slice, factor);
+        self.draw_distance = track_draw_distance(keys, cam_slice, factor, nfs_renderer::quest_active());
         // ENHANCEMENT E5: the far plane scaled by the draw-distance factor (1.0 = off = 700)
         self.camera.far = if self.vehicle.is_some() { nfs_renderer::VIEW_FAR * self.enh_reach() } else { FE_FAR };
         // ENHANCEMENT E55: the drawn camera turned round the car by the right stick (the slot's camera, the slice and the draw
@@ -537,6 +606,22 @@ impl App {
         }
         // ENHANCEMENTS E7 / E31: the photo mode's lens (its depth of field), the replay's lens
         self.photo_scene_fx();
+        // Use the interpolated car frame and the authored seat directly. Keep
+        // camera lag and scripted look animations out of the tracked view.
+        #[cfg(feature = "quest")]
+        let slot_camera = self.camera;
+        #[cfg(feature = "quest")]
+        let flat = self.quest_flat_panel();
+        #[cfg(feature = "quest")]
+        let flare_seat = self.renderer.as_mut().and_then(|r| {
+            let seat = self.driver_cam.map_or(self.camera.position, |dc| car_pos + car_rot * dc.position);
+            let camera = r.quest_camera(seat, car_rot, self.camera.far, flat, self.scene.mirror)?;
+            self.camera = camera;
+            self.camfx.view = None;
+            Some((seat, car_rot))
+        });
+        #[cfg(not(feature = "quest"))]
+        let flare_seat = None;
         self.main_sky_items(cam_slice, opts.sky_off);
         self.camera_diagnostics();
         // **TEST GLUE** (not in the original; stills of a fixed place, e.g. a track character):
@@ -550,7 +635,9 @@ impl App {
         }
         // the main view's frustum: the track walk's and the cars' (0x4430A0's test)
         let cull = self.main_cull_view();
-        self.track_walk(alpha, &cull);
+        let pose_tick = interpolated_tick(self.tick, alpha);
+        let effect_tick = if nfs_renderer::quest_active() { pose_tick } else { self.tick as f32 };
+        self.track_walk(alpha, effect_tick, &cull);
         self.ambient.rain.lamps.borrow_mut().clear();
         // ENHANCEMENT E29: in the bumper / driver views the car is rigid with the camera: it is carried with the shaken
         // camera, so the cockpit stays where it is on the screen while the world shakes (parallax)
@@ -561,12 +648,19 @@ impl App {
             }
             _ => (local_draw, local_pos, local_rot),
         };
-        self.track_and_car_items(opts, cull, alpha, (local_draw, local_pos, local_rot));
-        self.rain_frame();
+        self.track_and_car_items(opts, cull, alpha, (local_draw, local_pos, local_rot), flare_seat);
+        self.rain_frame(effect_tick);
         // ENHANCEMENT E36: the air of the view
         self.haze_frame();
         // ENHANCEMENT E44: the lighthouse beam
         self.lbeam_frame();
+        #[cfg(feature = "quest")]
+        {
+            if self.quest_in_car() {
+                self.quest_draw_cabin(local_draw, local_rot);
+            }
+            self.camera = slot_camera;
+        }
     }
 
     /// **The rear-view mirror** (AUDIT §O): the pass 0x468CA0 renders the view 0x4691D0 made — near
@@ -596,6 +690,16 @@ impl App {
     fn rear_mirror_camera(&self, car_pos: Vec3, car_rot: Quat) -> Option<Camera> {
         let playback_now = self.playback_running();
         let fwd = car_rot * Vec3::Z;
+        // Physical mirrors remain active during the start sequence and when the tray is off.
+        #[cfg(feature = "quest")]
+        if self.quest_in_car() {
+            let height = self.driver_cam.map_or(0.36, |cam| cam.position.y);
+            let position = car_pos + car_rot * Vec3::Y * height;
+            return Some(Camera {
+                position, target: position - fwd * 20.0, up: car_rot * Vec3::Y,
+                fov_y_radians: 2.0 * (1.25_f32 * 0.35).atan(), near: 0.18, far: super::mirror::MIRROR_FAR,
+            });
+        }
         (self.hud_state.hud_keys.live
             && self.hud_state.slides.mirror.0 == 3
             && self.vehicle.is_some()
@@ -706,7 +810,7 @@ impl App {
             let aspect = self.renderer.as_ref().map_or(1.6, |r| r.aspect());
             // ENHANCEMENT E29: the sun is laid out on the camera that is drawn (the shaken one), so it sits where the sky pass puts it
             let sun = self.sun_items(&self.render_camera(), aspect, SUN_VIEW_MAIN);
-            self.scene.shafts = self.light_shafts(aspect);
+            self.scene.shafts = self.light_shafts(aspect, &sun);
             let view = nfs_game::sky::SkyView { eye: self.camera.position, forward: (self.camera.target - self.camera.position).normalize_or_zero(), up: self.camera.up, main: true };
             let start = self.scene.items.len();
             self.scene.items.extend(s.draw_items(&view, false));
@@ -749,7 +853,7 @@ impl App {
 
     /// The main view's track walk 0x47F890 and what the walk's draws feed (smackables, projectors,
     /// the kind-3 emitters): `article_draws` for this frame.
-    fn track_walk(&mut self, alpha: f32, view: &nfs_game::world::CullView) {
+    fn track_walk(&mut self, alpha: f32, effect_tick: f32, view: &nfs_game::world::CullView) {
         if let Some(w) = self.world.as_mut() {
             // each smackable's article is drawn at its body's pose (0x483590, `skill-tests.md` §5.3)
             // PORT-DEVIATION D8 (PORT-DEVIATIONS.md) [the original draws the last tick, 0x483590 / 0x470E90]: at the pose blended by `alpha` between the
@@ -768,18 +872,18 @@ impl App {
             // PORT-DEVIATION D8 (PORT-DEVIATIONS.md) [the original draws the last tick, 0x483590 / 0x470E90]: the race time of the drawn pose — this tick's
             // `tick / 64` at `alpha` 1 (all the original draws), a fraction of a tick earlier
             // for a frame between two ticks, as the cars are blended; this tick's time at tick 0
-            w.animate((self.tick as f32 - 1.0 + alpha).max(0.0).min(self.tick as f32) / TICKS_PER_SEC_F32, self.walk_calls & 7 == 0);
+            w.animate(interpolated_tick(self.tick, alpha) / TICKS_PER_SEC_F32, self.walk_calls & 7 == 0);
             // water/flag UV scroll (`RCustomLayers::LayerUVAnimate`, the EAGL
             // layers): `TIMER_getTicks()` is two of this 64 Hz race tick, as the beacon uses below
-            w.animate_uv((self.tick * 2) as u32);
+            w.animate_uv_at(effect_tick * 2.0);
             // ENHANCEMENT E32: the track's parts on their bounce-lit copies (or back on the originals)
             if let Some(r) = self.renderer.as_mut() {
                 w.gi_update(r, self.enh.level(nfs_renderer::E32));
                 // the vertex-frame characters (0x450380's morph on `gGameTick`, `nfs_game::world::people`)
-                w.animate_people(r, self.tick as u32);
+                w.animate_people_at(r, effect_tick);
             }
             // the breakable props' pieces (`RE/notes/suspension-collision.md` §9)
-            w.break_props(self.tick as u32);
+            w.break_props_at(effect_tick);
             // the track walk 0x47F890 over the articles that carry `ef` parts (`RE/RENDERING.md`
             // "The track draw's culling") in `view` ([`Self::main_cull_view`]); the projectors of
             // the drawn articles go into the map `[0x627DFC]` for good (0x450DBD → 0x456090)
@@ -819,7 +923,7 @@ impl App {
 
     /// The track's near list, the cars and the skid marks with the track's far list in one
     /// farthest-first run, then the effects and the weather: the rest of `scene.items`.
-    fn track_and_car_items(&mut self, opts: RenderOptions, cull: nfs_game::world::CullView, alpha: f32, (local_draw, local_pos, local_rot): (Vec3, Vec3, Quat)) {
+    fn track_and_car_items(&mut self, opts: RenderOptions, cull: nfs_game::world::CullView, alpha: f32, (local_draw, local_pos, local_rot): (Vec3, Vec3, Quat), flare_seat: Option<(Vec3, Quat)>) {
         // The track's near list (`+4`, flag-2 geometry, nearest first) and its own `+0xC` entries
         // (flag-1 / flag-4 parts, instance items, a breakable's pieces) are kept apart here now: the
         // original's `+0xC` also holds the cars (0x4430A0 → 0x443229) and the skid marks (0x44FFC0),
@@ -835,6 +939,7 @@ impl App {
         let mut sc = std::mem::take(&mut self.scratch);
         let track_range_start = self.scene.items.len();
         if let Some(w) = &self.world {
+            Self::select_track_detail(&mut self.draws.article_draws, nfs_renderer::quest_active());
             w.track_draw_lists_into(&self.draws.article_draws, self.camera.position, &mut sc.lists);
             nfs_renderer::sort_order(&sc.lists.near, false, &mut sc.order);
             let near = &sc.lists.near;
@@ -902,7 +1007,8 @@ impl App {
             // builds its own, `Self::effect_items` from `Self::render_mirror`)
             let effects_start = self.scene.items.len();
             let draws = std::mem::take(&mut self.draws.article_draws);
-            self.effect_items(fwd, right, up, &draws, true, &mut sc.effects);
+            let view = EffectView { forward: fwd, right, up, seat: flare_seat };
+            self.effect_items(view, &draws, true, &mut sc.effects);
             self.draws.article_draws = draws;
             self.scene.items.extend(sc.effects.drain(..));
             self.effect_item_range = (effects_start, self.scene.items.len());
@@ -935,4 +1041,26 @@ fn shot_eye() -> Option<(Vec3, Vec3)> {
         (p.len() == 3).then(|| Vec3::new(p[0], p[1], p[2]))
     };
     Some((v(e)?, v(t)?))
+}
+
+impl App {
+    // Keep occlusion, clipping, sorting and the effect walk intact. Select
+    // the nearest source band for visible geometry just before batching it.
+    pub(super) fn select_track_detail(draws: &mut [Option<nfs_game::world::ArticleDraw>], full: bool) {
+        if full {
+            for draw in draws.iter_mut().flatten() {
+                draw.lod = 0;
+            }
+        }
+    }
+}
+
+#[test]
+fn track_detail_preserves_visibility_and_order() {
+    let draw = nfs_game::world::ArticleDraw { lod: 3, value: 420.0, order: (14, 5) };
+    let mut draws = [None, Some(draw)];
+    App::select_track_detail(&mut draws, false);
+    assert_eq!(draws[1], Some(draw));
+    App::select_track_detail(&mut draws, true);
+    assert_eq!(draws, [None, Some(nfs_game::world::ArticleDraw { lod: 0, ..draw })]);
 }

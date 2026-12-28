@@ -313,6 +313,8 @@ pub(crate) mod binding {
         LAMP_SHADOW = 25,
         /// ENHANCEMENT E23 (E23-LOWRES): the reduced-size lamps' light (`gpu/lamp_low.rs`)
         LAMP_LOW = 26,
+        /// Filtered copy of the original night map for Quest's projected headlights.
+        HEAD_MASK = 27,
     }
 }
 
@@ -450,9 +452,18 @@ pub(crate) fn tl_masks_on(e: &crate::Enhancements) -> bool {
     e.is_on(crate::E15) || e.is_on(crate::E23)
 }
 
+/// Separate render pass and pipeline family, outside the enhancement and lean masks.
+pub(crate) const MULTIVIEW: u32 = 1 << 22;
+/// Vertex-lit base with optional masked spot and lamp lighting on track items.
+pub(crate) const PRELIT: u32 = 1 << 23;
+/// Depth comparison for tracked views. Kept in the pipeline key, including prelit variants.
+pub(crate) const REVERSE_Z: u32 = 1 << 24;
+/// Resolve sky / world / cockpit coverage alongside the stereo colour.
+pub(crate) const SHAFT_MASK: u32 = 1 << 25;
+
 /// Whether a `//@if` condition holds for `feats`: names joined by `|` (any of them), or `!NAME`.
 fn cond_holds(cond: &str, feats: u32) -> bool {
-    let bit = |n: &str| feat::NAMES.iter().chain(lean::NAMES.iter()).find(|(k, _)| *k == n).unwrap_or_else(|| panic!("shader.wgsl: unknown part `{n}`")).1;
+    let bit = |n: &str| feat::NAMES.iter().chain(lean::NAMES.iter()).chain([("MULTIVIEW", MULTIVIEW), ("PRELIT", PRELIT), ("SHAFT_MASK", SHAFT_MASK)].iter()).find(|(k, _)| *k == n).unwrap_or_else(|| panic!("shader.wgsl: unknown part `{n}`")).1;
     if let Some(n) = cond.strip_prefix('!') {
         return feats & bit(n.trim()) == 0;
     }
@@ -466,15 +477,26 @@ fn cond_holds(cond: &str, feats: u32) -> bool {
 /// `shade()` — one pixel of the alps chase still differed from master's by 1/255, RE/notes/ENHANCEMENTS.md — so the original path
 /// must not contain it.) The marker lines themselves are dropped.
 pub(crate) fn mesh_shader_source(feats: u32) -> String {
+    mesh_shader_for_view(feats, crate::quest_active())
+}
+
+fn mesh_shader_for_view(feats: u32, quest: bool) -> String {
     let src = include_str!("shader.wgsl");
     let mut kept = String::with_capacity(src.len());
     // one entry per open `//@if`: whether its lines are kept (an enclosing cut block cuts the inner ones too)
     let mut stack: Vec<bool> = Vec::new();
-    for line in src.split_inclusive('\n') {
+    let extra = if feats & PRELIT != 0 {
+        include_str!("gpu/prelit.wgsl")
+    } else { "" };
+    for line in src.split_inclusive('\n').chain(extra.split_inclusive('\n')) {
         let t = line.trim();
         if let Some(c) = t.strip_prefix("//@if ") {
             let outer = stack.last().copied().unwrap_or(true);
-            stack.push(outer && cond_holds(c.trim(), feats));
+            stack.push(outer && match c.trim() {
+                "QUEST" => quest,
+                "!QUEST" => !quest,
+                part => cond_holds(part, feats),
+            });
         } else if t == "//@endif" {
             stack.pop().expect("shader.wgsl: //@endif without //@if");
         } else if stack.last().copied().unwrap_or(true) {
@@ -524,6 +546,22 @@ pub(crate) mod tests {
     /// PERF-B: with every part the shader is `shader.wgsl` as it is, only without the marker lines; every part's name is used by
     /// the shader, and each part cuts something.
     #[test]
+    fn multiview_mesh_variants_validate() {
+        for parts in [0, feat::ALL, PRELIT, PRELIT | feat::FOGSUN, MULTIVIEW | SHAFT_MASK, MULTIVIEW | PRELIT | SHAFT_MASK, MULTIVIEW, MULTIVIEW | feat::ALL, MULTIVIEW | PRELIT | feat::FOGSUN, MULTIVIEW | PRELIT,
+            MULTIVIEW | PRELIT | feat::SPOT, MULTIVIEW | PRELIT | feat::LAMPS,
+            MULTIVIEW | PRELIT | feat::SPOT | feat::LAMPS | feat::LSHAD | feat::FOGSUN] {
+            for quest in [false, true] {
+                let src = mesh_shader_for_view(parts, quest);
+                assert_eq!(src.contains("@builtin(view_index)"), parts & MULTIVIEW != 0);
+                assert_eq!(src.contains("var t_head_mask:"), quest);
+                let module = naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&src)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&module).unwrap_or_else(|e| panic!("{parts:#x}, quest={quest}: {e:?}"));
+            }
+        }
+    }
+
+    #[test]
     fn the_mesh_shader_parts() {
         let src = include_str!("shader.wgsl");
         // (the `//@if !NAME` blocks are what a shader without the part has instead: not nested, cut with every part)
@@ -535,14 +573,15 @@ pub(crate) mod tests {
             let t = l.trim();
             if let Some(c) = t.strip_prefix("//@if ") {
                 let lean_not = c.strip_prefix('!').is_some_and(|n| lean::NAMES.iter().any(|(k, _)| *k == n.trim()));
-                stack.push(c.starts_with('!') && !lean_not);
+                stack.push(matches!(c, "MULTIVIEW" | "PRELIT" | "SHAFT_MASK" | "QUEST")
+                    || (c.starts_with('!') && !matches!(c, "!PRELIT" | "!QUEST") && !lean_not));
             } else if t == "//@endif" {
                 stack.pop();
             } else if !stack.iter().any(|&cut| cut) {
                 unmarked.push_str(l);
             }
         }
-        assert!(mesh_shader_source(feat::ALL) == crate::wgsl::compose(&[&wgsl_consts(), crate::wgsl::IGN, crate::wgsl::ANGLES, crate::wgsl::BYTE, crate::wgsl::NDC_UV, crate::wgsl::LINEAR_Z, SH_LUMA, &faces_wgsl(), OBJECT_WGSL, &unmarked]), "the full shader is not shader.wgsl");
+        assert!(mesh_shader_for_view(feat::ALL, false) == crate::wgsl::compose(&[&wgsl_consts(), crate::wgsl::IGN, crate::wgsl::ANGLES, crate::wgsl::BYTE, crate::wgsl::NDC_UV, crate::wgsl::LINEAR_Z, SH_LUMA, &faces_wgsl(), OBJECT_WGSL, &unmarked]), "the full shader is not shader.wgsl");
         let all = mesh_shader_source(feat::ALL);
         for (name, bit) in feat::NAMES {
             assert!(src.contains(&format!("//@if {name}")) || src.contains(&format!("|{name}")), "{name} not used by shader.wgsl");

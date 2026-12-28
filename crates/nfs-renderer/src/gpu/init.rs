@@ -8,11 +8,19 @@ impl Core {
     pub fn new(window: Arc<Window>) -> Result<Self> {
         #[cfg(target_os = "android")]
         let android_window = window.clone();
-        let DeviceSetup { _instance, surface, adapter, device, queue, config, edr, present_modes, ms_supported, hdr_ok, ms_supported_hdr, gpu_class, surface_copy } = Self::create_device(window)?;
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        let boot = crate::quest::Bootstrap::new()?;
+        let DeviceSetup { _instance, surface, adapter, device, queue, config, edr, present_modes, ms_supported, hdr_ok, ms_supported_hdr, gpu_class, surface_copy } = Self::create_device(window,
+            #[cfg(all(target_os = "android", feature = "quest"))]
+            boot.as_ref(),
+        )?;
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        let quest = boot.map(|boot| crate::quest::Race::new(boot, &device)).transpose()?;
         let format = config.format;
         let depth_view = Self::make_depth(&device, &config);
 
         let MeshSetup { shader, globals_layout, object_layout, material_layout, sky_layout, csm_state, spot_state, lamp_state, contact_state, pipeline_layout, pipelines } = Self::create_mesh_setup(&device, format);
+        let pipelines: Arc<[wgpu::RenderPipeline]> = pipelines.into();
 
         let globals_buf = gfx::uniform_buf::<GlobalsUniform>(&device, "globals");
         let headlight_map_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -21,6 +29,12 @@ impl Core {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Keep the original packed bytes for vertex lighting and police beacons.
+        // The decal gets hardware bilinear filtering, with no per-frame upload.
+        #[cfg(feature = "quest")]
+        let head_mask = gfx::texture_2d(&device, "headlight coverage", 128, 128, wgpu::TextureFormat::R8Unorm,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST)
+            .create_view(&Default::default());
         // The projector's texture is the one its track's `sh80` material loaded: 0x44B000 →
         // 0x44D320 only looks it up, by the part's key `(+0x18, +0x1C)`, which on each of the five
         // tracks with projectors is that material's `(mt+0x24, mt+0x28)` (`texblock` example). The
@@ -79,6 +93,8 @@ impl Core {
         let globals_bg = materials::GlobalsSet {
             globals: &globals_buf,
             night_map: &headlight_map_buf,
+            #[cfg(feature = "quest")]
+            head_mask: &head_mask,
             proj: &proj_default_view,
             proj_sampler: &proj_samplers[0],
             head: &proj_default_view,
@@ -113,7 +129,18 @@ impl Core {
         let SceneSamplers { samplers, point_samplers, level0_samplers, point_level0_samplers, compute_supported, aniso_supported, aniso_samplers, sprite_sampler } = Self::create_samplers(&device, &adapter);
         let SpriteSetup { sprite_layout, sprite_pipeline, sprite_flat_pipeline, sprite_depth_pipelines, belt, sprite_buf } = Self::create_sprite_setup(&device, format);
         let presenter = crate::present::Presenter::new(&device);
+        let track_samplers = super::materials::track_samplers(&device, 1);
         let mut r = Self {
+            #[cfg(all(target_os = "android", feature = "quest"))]
+            quest,
+            #[cfg(feature = "quest")]
+            eye: None,
+            #[cfg(feature = "quest")]
+            stereo: None,
+            #[cfg(feature = "quest")]
+            quest_shafts: Default::default(),
+            #[cfg(feature = "quest")]
+            preview: None,
             #[cfg(target_os = "android")]
             android_surface: (_instance, android_window),
             #[cfg(target_os = "android")]
@@ -147,8 +174,8 @@ impl Core {
             },
             pipes: state::PipelineCache {
                 pipelines: pipelines.clone(),
-                sets: std::collections::HashMap::from([(1, pipelines.clone())]),
-                vars: std::array::from_fn(|_| Vec::new()),
+                sets: std::collections::HashMap::from([(1, pipelines)]),
+                vars: std::array::from_fn(|_| None),
                 cur: [1; fill::ItemVariant::COUNT],
                 var_set: [0; fill::ItemVariant::COUNT],
                 builder: Default::default(),
@@ -166,6 +193,7 @@ impl Core {
                 level0: level0_samplers,
                 point_level0: point_level0_samplers,
                 aniso: aniso_samplers,
+                track: track_samplers,
                 aniso_clamp: 1,
                 aniso_supported,
                 sprite: sprite_sampler,
@@ -186,6 +214,8 @@ impl Core {
             globals_buf,
             globals_bg,
             headlight_map_buf,
+            #[cfg(feature = "quest")]
+            head_mask,
             proj_tex: None,
             head_tex: None,
             sky_bgs: Vec::new(),
@@ -245,6 +275,8 @@ impl Core {
                 gfx::bgl_sampler(b::PROJ_SAMPLER, wgpu::SamplerBindingType::Filtering),
                 // `HEAD` of `Render/common.fsh`, the headlight decal `LayerUVLight` projects
                 gfx::bgl_float(b::HEAD_TEX, true),
+                #[cfg(feature = "quest")]
+                gfx::bgl_float(b::HEAD_MASK, true),
                 // ENHANCEMENT E8: the six environment faces of the player's car
                 wgpu::BindGroupLayoutEntry {
                     binding: b::REFL,
@@ -305,7 +337,7 @@ impl Core {
         let contact_state = contact::ContactState::new(device, "contact uniform");
         // PERF (CPU-FRAME): the sky map's group before the material's (`shader.wgsl`: a material change binds only its own group again)
         let pipeline_layout = gfx::pipeline_layout(device, "mesh pipeline layout", &[&globals_layout, &object_layout, &sky_layout, &material_layout]);
-        let pipelines = build_mesh_pipelines(device, &shader, &pipeline_layout, format, 1, false);
+        let pipelines = build_mesh_pipelines(device, &shader, &pipeline_layout, format, 1, false, 0);
         MeshSetup { shader, globals_layout, object_layout, material_layout, sky_layout, csm_state, spot_state, lamp_state, contact_state, pipeline_layout, pipelines }
     }
 
@@ -415,7 +447,7 @@ impl Core {
         Self::make_depth_sized(device, config.width, config.height)
     }
 
-    pub(super) fn make_depth_sized(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    pub(crate) fn make_depth_sized(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
         device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("depth"),
@@ -498,6 +530,8 @@ impl Core {
     /// Configure the window's surface from `self.config`. ENHANCEMENT E33: with the EDR output on, the surface is an
     /// extended-range `Rgba16Float` one (`self.config` keeps the 8-bit format every pipeline of the byte path is built for).
     pub(super) fn configure_surface(&self) {
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        if self.quest.is_some() { return; }
         #[cfg(target_os = "macos")]
         if self.edr.on {
             let mut c = self.config.clone();
@@ -528,6 +562,14 @@ impl Core {
     /// ENHANCEMENT E33: the display does extended-range output (the row of the switch is live).
     pub fn edr_available(&self) -> bool {
         self.edr.available()
+    }
+
+    /// A 4x MSAA eye pair shares one large colour/depth buffer. Release the
+    /// old size on mode changes without evicting mirror or reflection targets.
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub(crate) fn release_eye_targets(&mut self, size: (u32, u32)) {
+        self.cache.ms.retain(|&(w, h, _), _| (w, h) != size);
+        self.cache.depth.remove(&size);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

@@ -258,6 +258,10 @@ pub fn resolve(pkg: &Package, catalog: &[CarCatalogEntry]) -> Result<Resim, Stri
         // its live race built the roof, the body and the open-car test from; a network launch writes no `.PASSENGER`
         cabrio_down: Some(lrec.num(cid::CABRIODOWN).unwrap_or(0)),
         passenger: Some(0),
+        aids: Some(crate::replay::DriverAids {
+            traction: lrec.num(cid::TRACTION).is_some_and(|v| v != 0),
+            abs: lrec.num(cid::ABS).is_some_and(|v| v != 0),
+        }),
     };
     // the lanes: the exchange's receiver (`Client::receive`) pushes, per frame, two entries per car -- the block of the car's player
     // id, decoded with and then without the command bits

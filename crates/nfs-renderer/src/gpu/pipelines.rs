@@ -47,8 +47,7 @@ pub(super) enum Group {
     /// the layered passes of a blended material (`fs_layers`, the plain pair), without / with depth writes
     Layered { zwrite: bool },
     /// ENHANCEMENT E1 (FOLIAGE-OVERDRAW): an alpha-TESTED opaque draw whose test can never fail (`Core::solid_draws`): the plain
-    /// opaque pipeline with no coverage and no `discard` (`fs_opaque_solid`), so the GPU keeps its hidden-surface removal; only in
-    /// a multisampled set (a 1-sample set has no such group: the original's `fs_opaque`, `PipelineKey::index`)
+    /// opaque pipeline with no coverage and no discard. Quest also uses it at one sample.
     Solid,
 }
 
@@ -56,9 +55,16 @@ pub(super) enum Group {
 const BLEND_PAIRS: u8 = 4;
 
 impl Group {
+    pub(super) fn can_skip_discard(self, single_sample_quest: bool, always_passes: bool) -> bool {
+        match self {
+            Group::Opaque => single_sample_quest,
+            Group::AlphaToCoverage => always_passes,
+            _ => false,
+        }
+    }
+
     /// The group's place in a set: 0 opaque, 1..=4 the pairs, 5..=8 the pairs with depth writes, then E1's alpha-to-coverage
-    /// group (`multisampled` sets only), then the two layered groups (master's 9 / 10), then E1's solid group (`multisampled`
-    /// sets only).
+    /// group (`multisampled` sets only), then the two layered groups (master's 9 / 10), then the optional solid group.
     fn slot(self, multisampled: bool) -> usize {
         let layered = if multisampled { 10 } else { 9 };
         match self {
@@ -68,6 +74,7 @@ impl Group {
             Group::AlphaToCoverage => 0,
             Group::Layered { zwrite } => layered + zwrite as usize,
             Group::Solid if multisampled => 12,
+            Group::Solid if crate::quest_active() => 11,
             Group::Solid => 0,
         }
     }
@@ -80,7 +87,7 @@ impl Group {
             .chain(blends(true))
             .chain(multisampled.then_some(Group::AlphaToCoverage))
             .chain([false, true].map(|zwrite| Group::Layered { zwrite }))
-            .chain(multisampled.then_some(Group::Solid))
+            .chain((multisampled || crate::quest_active()).then_some(Group::Solid))
     }
 }
 
@@ -136,9 +143,9 @@ struct MeshPipeSpec {
 /// The mesh pipelines (54: blend group × cull × depth, [`PipelineKey`]; with `samples > 1` six more, the alpha-to-coverage
 /// opaque group 9 — ENHANCEMENT E1; then the two layered groups, 12 — master's 9 / 10; with `samples > 1` six more, E1's solid
 /// group 12) for a target of `samples`.
-pub(super) fn build_mesh_pipelines(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeline_layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, samples: u32, temporal: bool) -> Vec<wgpu::RenderPipeline> {
+pub(super) fn build_mesh_pipelines(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeline_layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, samples: u32, temporal: bool, feats: u32) -> Vec<wgpu::RenderPipeline> {
     // (the pipelines compile independently: built on worker threads, kept in the set's order)
-    super::kit::par_build_on(&set_specs(samples), in_frame_workers(), |spec| make_mesh_pipeline(device, shader, pipeline_layout, format, samples, temporal, spec))
+    super::kit::par_build_on(&set_specs(samples), in_frame_workers(), |spec| make_mesh_pipeline(device, shader, pipeline_layout, format, samples, temporal, feats, spec))
 }
 
 /// The specs of a set's pipelines for a target of `samples`, in the set's order ([`PipelineKey::set`]).
@@ -152,7 +159,7 @@ fn in_frame_workers() -> usize {
 }
 
 /// One mesh pipeline of a set (`build_mesh_pipelines`).
-fn make_mesh_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeline_layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, samples: u32, temporal: bool, spec: &MeshPipeSpec) -> wgpu::RenderPipeline {
+fn make_mesh_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeline_layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, samples: u32, temporal: bool, feats: u32, spec: &MeshPipeSpec) -> wgpu::RenderPipeline {
     // Thrash state 0x38's pairs (`dx7z.dll` 0x600046BB): 1 `SRCALPHA`/`ONE` (the general arm;
     // two device kinds take `ONE`/`ONE`), 2 `ZERO`/`INVSRCALPHA`, 3 `DESTCOLOR`/`ZERO`
     let pair_state = |pair: u8| {
@@ -198,13 +205,23 @@ fn make_mesh_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeli
         targets.push(Some(wgpu::ColorTargetState { format: crate::temporal::MASK_FORMAT, blend: re.0, write_mask: re.1 }));
         targets.push(Some(wgpu::ColorTargetState { format: crate::temporal::MASK_FORMAT, blend: re.0, write_mask: re.1 }));
     }
+    if feats & crate::classes::SHAFT_MASK != 0 {
+        // Only depth writers occlude the sun. Sky, glass and smoke retain the
+        // coverage behind them. Alpha-to-coverage applies to both outputs.
+        targets.push(Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::R8Unorm,
+            blend: None,
+            write_mask: if depth && (!blend || zwrite) { wgpu::ColorWrites::RED } else { wgpu::ColorWrites::empty() },
+        }));
+    }
     let pair_const = [("PAIR", pair as f64)];
+    let prelit = feats & crate::classes::PRELIT != 0;
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("mesh pipeline"),
         layout: Some(pipeline_layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if prelit { "vs_prelit" } else { "vs_main" }),
             compilation_options: Default::default(),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -215,6 +232,10 @@ fn make_mesh_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeli
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(match (temporal, blend) {
+                (false, true) if prelit => "fs_prelit_blend",
+                (false, false) if prelit && a2c => "fs_prelit_a2c",
+                (false, false) if prelit && (solid || samples > 1) => "fs_prelit_solid",
+                (false, false) if prelit => "fs_prelit_test",
                 (true, true) if layers => "fs_layers_t",
                 (false, true) if layers => "fs_layers",
                 (true, true) => "fs_main_t",
@@ -246,14 +267,20 @@ fn make_mesh_pipeline(device: &wgpu::Device, shader: &wgpu::ShaderModule, pipeli
             // (`RE/notes/frontend-3d.md` §9). *(The port kept `LESS` until 2026-09-25,
             // for a fight that was the rooms' own states — file order, no pair — not the
             // depth test.)*
-            depth_compare: Some(if depth { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }),
+            depth_compare: Some(if !depth {
+                wgpu::CompareFunction::Always
+            } else if feats & crate::classes::REVERSE_Z != 0 {
+                wgpu::CompareFunction::GreaterEqual
+            } else {
+                wgpu::CompareFunction::LessEqual
+            }),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         // ENHANCEMENT E1: `samples` 1 (the original) is `Default::default()`; the alpha-test
         // variants (`a2c`) turn the alpha into coverage
         multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: a2c },
-        multiview_mask: None,
+        multiview_mask: super::stereo::mask(feats & crate::classes::MULTIVIEW != 0),
         cache: crate::shader_cache::pipeline_cache(device).as_ref(),
     })
 }
@@ -287,7 +314,7 @@ impl SetWork {
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
             let Some(spec) = self.specs.get(i) else { return };
-            let p = make_mesh_pipeline(&self.device, &self.module, &self.layout, self.format, self.samples, self.temporal, spec);
+            let p = make_mesh_pipeline(&self.device, &self.module, &self.layout, self.format, self.samples, self.temporal, (self.key >> FEATS_SHIFT) as u32, spec);
             let Ok(mut o) = self.out.lock() else { return };
             o.0[i] = Some(p);
             o.1 -= 1;
@@ -344,6 +371,17 @@ impl SetSpec {
 
 /// The low bits of a set's key (sample count, float, temporal): its family without the parts.
 const BASE_MASK: u64 = (1 << FEATS_SHIFT) - 1;
+
+/// The rear-view shader has no second eye, light loops or shaft mask.
+/// PRELIT is never part of the base family, so an ordinary material cannot
+/// select a specialized pipeline while waiting for its own set to build.
+fn prelit_feats(feats: u32, v: usize) -> u32 {
+    use crate::classes::{feat, MULTIVIEW, PRELIT, REVERSE_Z, SHAFT_MASK};
+    let mut keep = feat::FOGSUN | MULTIVIEW | REVERSE_Z | SHAFT_MASK;
+    if v & 4 != 0 { keep |= feat::SPOT; }
+    if v & 8 != 0 { keep |= feat::LAMPS | feat::LSHAD; }
+    PRELIT | (feats & keep)
+}
 
 /// PERF (PERF-D): the parts of item variant `v` of the parts `feats` (`fill::ItemVariant`: bit 0 the surface parts, bit 1 the
 /// effect parts; ENHANCEMENT E15 / E23, TUNNEL-LIGHTS: bit 2 the spots, bit 3 the street lamps and E47's lookup inside their loop).
@@ -576,7 +614,7 @@ impl Core {
     ///
     /// ENHANCEMENT E9 (E9-FOLVAR): `lean` = this frame can give items the lean receiver variant (bit 5: a sun frame of the main
     /// view, `gpu/folvar.rs`); without it those variants draw with the set of the same variant without bit 5 and no set is asked for.
-    pub(super) fn ensure_pipelines(&mut self, samples: u32, hdr: bool, temporal: bool, shut: u32, lean: bool) {
+    pub(super) fn ensure_pipelines(&mut self, samples: u32, hdr: bool, temporal: bool, shut: u32, lean: bool, shaft_mask: bool) {
         self.take_built_sets();
         // PERF (PERF-B): the shader has only the parts the switches can run, less those the mirror's pass never runs (its own set)
         let mut fam = crate::classes::mesh_features(&self.enhancements);
@@ -587,6 +625,13 @@ impl Core {
         // family without the read, so it waits for and prewarms those sets only
         if shut & crate::classes::feat::LAMPTEX != 0 {
             fam &= !crate::classes::feat::LAMPTEX;
+        }
+        if self.is_multiview() {
+            fam |= crate::classes::MULTIVIEW;
+            if shaft_mask { fam |= crate::classes::SHAFT_MASK; }
+        }
+        if self.reverse_z() {
+            fam |= crate::classes::REVERSE_Z;
         }
         let spec = |feats: u32| SetSpec { feats, samples, hdr, temporal };
         let full = spec(fam);
@@ -599,14 +644,16 @@ impl Core {
         // surface parts with bit 0, the effect parts with bit 1. A variant whose set is an earlier one's draws with that set.
         let feats = fam & !shut;
         let mut chosen = [0u64; fill::ItemVariant::COUNT];
+        let quest_mesh = self.quest_mesh_pass();
         for v in 0..fill::ItemVariant::COUNT {
             let lean_bit = usize::from(fill::ItemVariant::LEAN);
-            if v & lean_bit != 0 && !lean {
+            let prelit = quest_mesh && (v & !12) == lean_bit;
+            if v & lean_bit != 0 && !lean && !prelit {
                 chosen[v] = chosen[v & !lean_bit];
                 continue;
             }
             let c = &mut chosen[v];
-            let want = spec(variant_feats(feats, v));
+            let want = spec(if prelit { prelit_feats(feats, v) } else { variant_feats(feats, v) });
             if self.pipes.exact && !self.pipes.sets.contains_key(&want.key()) {
                 self.queue_set(want, true);
                 self.wait_or_build(want);
@@ -629,7 +676,7 @@ impl Core {
         self.pipes.pipelines = self.pipes.sets[&chosen[0]].clone();
         self.pipes.multisampled = samples > 1;
         for v in 1..fill::ItemVariant::COUNT {
-            self.pipes.vars[v - 1] = if var_set[v] as usize == v { self.pipes.sets[&chosen[v]].clone() } else { Vec::new() };
+            self.pipes.vars[v - 1] = (var_set[v] as usize == v).then(|| self.pipes.sets[&chosen[v]].clone());
         }
         self.pipes.var_set = var_set;
         self.pipes.cur = chosen;
@@ -712,7 +759,7 @@ impl Core {
         tracing::info!(samples = b.spec.samples, hdr = b.spec.hdr, temporal = b.spec.temporal, parts = format_args!("{:#06x}", b.spec.feats), ms = b.ms, dx12_cache = crate::shader_cache::dx12_stats(), "mesh pipeline set built (builder thread)");
         self.pipes.stats.taken += 1;
         self.pipes.stats.built_ms += b.ms;
-        self.pipes.sets.entry(key).or_insert(b.set);
+        self.pipes.sets.entry(key).or_insert_with(|| b.set.into());
     }
 
     /// PERF (PERF-D): the set `spec` now: waited for when it is queued (moved to the front), else built in the frame.
@@ -722,6 +769,8 @@ impl Core {
             return;
         }
         let t0 = std::time::Instant::now();
+        #[cfg(feature = "quest")]
+        let trace_wait = || crate::quest_trace::change(|f| f.pipeline_us += t0.elapsed().as_micros() as u64);
         if self.pipes.builder.queued.contains(&key) {
             self.pipes.builder.promote(key);
             // FE-PREWARM: the frame's own threads join the set being built (this one, or one ahead of it in the queue, which
@@ -744,6 +793,8 @@ impl Core {
                 }
             }
             if self.pipes.sets.contains_key(&key) {
+                #[cfg(feature = "quest")]
+                trace_wait();
                 self.pipes.stats.frame_wait_ms += crate::prof::elapsed_ms(t0) as f32;
                 tracing::info!(parts = format_args!("{:#06x}", spec.feats), ms = crate::prof::elapsed_ms(t0) as f32, "mesh pipeline set waited for");
                 return;
@@ -755,15 +806,21 @@ impl Core {
         }
         let shader = if spec.feats != 0 { &self.pipes.shaders[&spec.feats] } else { &self.pipes.shader };
         let (layout, format) = self.set_target(spec);
-        let set = build_mesh_pipelines(&self.device, shader, &layout, format, spec.samples, spec.temporal);
+        let set = build_mesh_pipelines(&self.device, shader, &layout, format, spec.samples, spec.temporal, spec.feats);
         tracing::info!(samples = spec.samples, hdr = spec.hdr, temporal = spec.temporal, parts = format_args!("{:#06x}", spec.feats), ms = crate::prof::elapsed_ms(t0) as f32, "mesh pipeline set built (in the frame)");
+        #[cfg(feature = "quest")]
+        trace_wait();
         self.pipes.stats.frame_wait_ms += crate::prof::elapsed_ms(t0) as f32;
-        self.pipes.sets.insert(key, set);
+        self.pipes.sets.insert(key, set.into());
     }
 
     /// The layout and colour format of a set: the temporal set's object layout has the matrices and its vector / mask targets
     /// (ENHANCEMENT ENH-TEMPORAL), the float set the scene's float format (ENHANCEMENT E7).
     fn set_target(&self, spec: SetSpec) -> (wgpu::PipelineLayout, wgpu::TextureFormat) {
+        #[cfg(feature = "quest")]
+        if spec.feats & crate::classes::MULTIVIEW != 0 {
+            return (self.stereo.as_ref().unwrap().layout.clone(), self.config.format);
+        }
         if spec.temporal {
             (self.taa.gpu.as_ref().expect("temporal gpu").pipeline_layout.clone(), HDR_FORMAT)
         } else {
@@ -825,7 +882,9 @@ impl Core {
     /// build: a frame still waits for what it needs.
     pub(super) fn prewarm_pipelines(&mut self) {
         let fam = crate::classes::mesh_features(&self.enhancements);
-        if fam == 0 {
+        // Quest still needs stereo and mirror variants with all optional
+        // mesh effects disabled. Build them while the track is loading.
+        if fam == 0 && !crate::quest_active() {
             return;
         }
         // ENHANCEMENT E23 (E23-LOWRES): the plain prewarm (the family without the read of the reduced light); the read's sets are queued by
@@ -834,9 +893,26 @@ impl Core {
         let hdr = self.enhancements.is_on(crate::E7) && self.hdr_ok;
         let temporal = hdr && self.taa.gpu.is_some() && (self.taa.temporal.is_some() || self.temporal_want().is_some());
         let mirror_hdr = hdr && crate::tonemap_mode(self.enhancements.level(crate::E7)) != 0;
+        let main = fam;
+        #[cfg(feature = "quest")]
+        let main = if self.stereo_compatible() && self.prepare_stereo() {
+            let depth = if self.supports_reversed_depth() { crate::classes::REVERSE_Z } else { 0 };
+            let mask = if self.shaft_mask_enabled(self.enh_samples(false)) { crate::classes::SHAFT_MASK } else { 0 };
+            fam | crate::classes::MULTIVIEW | depth | mask
+        } else { main };
+        let mirror = SetSpec { feats: fam & !crate::classes::feat::NOT_IN_MIRROR, samples: self.enh_samples(mirror_hdr), hdr: mirror_hdr, temporal: false };
+        if main & crate::classes::MULTIVIEW != 0 {
+            self.queue_set(SetSpec { feats: prelit_feats(mirror.feats, 0), ..mirror }, false);
+            for bits in [0, 4, 8, 12] {
+                self.queue_set(SetSpec {
+                    feats: prelit_feats(main, bits),
+                    samples: self.enh_samples(false), hdr: false, temporal: false,
+                }, false);
+            }
+        }
         let mut fams = vec![
-            SetSpec { feats: fam, samples: if temporal { 1 } else { self.enh_samples(hdr) }, hdr, temporal },
-            SetSpec { feats: fam & !crate::classes::feat::NOT_IN_MIRROR, samples: self.enh_samples(mirror_hdr), hdr: mirror_hdr, temporal: false },
+            SetSpec { feats: main, samples: if temporal { 1 } else { self.enh_samples(hdr) }, hdr, temporal },
+            mirror,
         ];
         if self.enhancements.is_on(crate::E8) {
             fams.push(SetSpec { feats: fam, samples: 1, hdr, temporal: false });
@@ -885,6 +961,53 @@ mod tests {
     use super::*;
     use crate::classes::feat;
 
+    #[test]
+    fn discard_is_retained_for_cutouts_and_blended_draws() {
+        for single in [false, true] {
+            assert!(!Group::AlphaToCoverage.can_skip_discard(single, false));
+            assert!(Group::AlphaToCoverage.can_skip_discard(single, true));
+            assert_eq!(Group::Opaque.can_skip_discard(single, false), single);
+            for zwrite in [true, false] {
+                assert!(!Group::Layered { zwrite }.can_skip_discard(single, true));
+                for pair in 0..BLEND_PAIRS {
+                    assert!(!Group::Blend { pair, zwrite }.can_skip_discard(single, true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_prelit_keeps_fog_without_stereo_or_unavailable_lights() {
+        use crate::classes::{MULTIVIEW, PRELIT, REVERSE_Z, SHAFT_MASK};
+        let mirror = feat::ALL & !feat::NOT_IN_MIRROR;
+        for bits in [0, 4, 8, 12] {
+            assert_eq!(prelit_feats(mirror, bits), PRELIT | feat::FOGSUN);
+            let view = MULTIVIEW | REVERSE_Z | SHAFT_MASK;
+            let lit = prelit_feats(feat::ALL | view, bits);
+            assert_eq!(lit & view, view);
+            assert_eq!(lit & feat::SPOT != 0, bits & 4 != 0);
+            assert_eq!(lit & feat::LAMPS != 0, bits & 8 != 0);
+        }
+    }
+
+    #[test]
+    fn tracked_depth_survives_material_specialization_and_cache_lookup() {
+        use crate::classes::{MULTIVIEW, REVERSE_Z};
+        for view in [0, MULTIVIEW, MULTIVIEW | crate::classes::SHAFT_MASK] {
+            let family = view | feat::FOGSUN | feat::TLMASK | feat::SPOT | feat::LAMPS;
+            for variant in 0..fill::ItemVariant::COUNT {
+                let forward = variant_feats(family, variant);
+                let reversed = variant_feats(family | REVERSE_Z, variant);
+                assert_eq!(reversed, forward | REVERSE_Z);
+                assert_eq!(forward & view, view);
+                let spec = SetSpec { feats: forward, samples: 4, hdr: false, temporal: false };
+                let rev = SetSpec { feats: reversed, ..spec };
+                assert!(superset_of([rev.key()].into_iter(), spec, forward).is_none());
+                assert!(superset_of([spec.key()].into_iter(), rev, reversed).is_none());
+            }
+        }
+    }
+
     /// PERF-D: the stand-in has every wanted part, none outside the family, the fewest others; the family's whole set qualifies.
     #[test]
     fn the_stand_in_is_the_smallest_superset() {
@@ -932,12 +1055,12 @@ mod tests {
 
     /// The keys' indices are the hand-written scheme they replaced: `group * 6 + 2 * cull + !depth`, the blend groups `1 + pair`
     /// and `5 + pair` (with depth writes), E1's alpha-to-coverage group 9 in a multisampled set, the layered groups 9 / 10 (10 / 11
-    /// multisampled), E1's solid group 12 (multisampled only, after master's groups); and `PipelineKey::set` lists every key once,
+    /// multisampled), the solid group last (MSAA or Quest); and `PipelineKey::set` lists every key once,
     /// in index order.
     #[test]
     fn the_pipeline_keys_are_the_old_index_scheme() {
         for ms in [false, true] {
-            let len = if ms { 78 } else { 66 };
+            let len = if ms { 78 } else if crate::quest_active() { 72 } else { 66 };
             let keys: Vec<_> = PipelineKey::set(ms).collect();
             assert_eq!(keys.len(), len);
             for (i, k) in keys.iter().enumerate() {
@@ -954,8 +1077,7 @@ mod tests {
                         assert_eq!(idx(Group::Blend { pair, zwrite: true }), (5 + pair as usize) * 6 + sub);
                     }
                     assert_eq!(idx(Group::AlphaToCoverage), if ms { 9 * 6 + sub } else { sub });
-                    // FOLIAGE-OVERDRAW: a 1-sample set draws E1's solid group with the original's opaque pipeline
-                    assert_eq!(idx(Group::Solid), if ms { 12 * 6 + sub } else { sub });
+                    assert_eq!(idx(Group::Solid), if ms { 12 * 6 + sub } else if crate::quest_active() { 11 * 6 + sub } else { sub });
                     let first = if ms { 10 } else { 9 };
                     assert_eq!(idx(Group::Layered { zwrite: false }), first * 6 + sub);
                     assert_eq!(idx(Group::Layered { zwrite: true }), (first + 1) * 6 + sub);

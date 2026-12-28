@@ -428,20 +428,50 @@ impl Hud {
         self.tray(out, aspect, tx, ty, tw, th);
         // the rule over the title: `(h − 2) − title height − 1` (0x422CFE…0x422D2A)
         self.tray_rule(out, aspect, tx, ty, tw, th - 2.0 - EXT_MAIN - 1.0);
+        self.damage_diagram(out, aspect, zones, (tx + 5., ty + 4.), false);
+        // the labels over the gauge at `y + 2 + 2·27 + 4`, the gauge 6 px lower plus a label height
+        let label_y = ty + 2.0 + 54.0 + 4.0;
+        let lh = FONT_ITALIC;
+        self.text(out, aspect, labels[0], (tx + 5.0, label_y), lh, self.display());
+        let w100 = self.text_width(labels[1], lh);
+        self.text(out, aspect, labels[1], (tx + tw - 6.0 - w100, label_y), lh, self.display());
+        let gy = label_y + 4.0 + EXT_ITALIC;
+        let mid = tx + (tw / 2.0).trunc();
+        out.push(Self::damage_quad(aspect, self.damage_gauge.0, [tx + 5.0, gy, mid - tx - 5.0, 6.0], false, [1.0; 4]));
+        out.push(Self::damage_quad(aspect, self.damage_gauge.1, [mid, gy, tx + tw - 5.0 - mid, 6.0], false, [1.0; 4]));
+        // correct the gauge textures' sampling to run texel centre to texel centre
+        let n = out.len();
+        for s in &mut out[n - 2..] {
+            s.uv_min = [0.25, 0.5];
+            s.uv_max = [0.75, 0.5];
+        }
+        let colour = self.damage_title(over_limit);
+        // ENHANCEMENT E53 (alignment): the title centred under the rule
+        let rule = ty + th - 2.0 - EXT_MAIN - 1.0;
+        let ly = self.top_in(labels[2], FONT_MAIN, ty + th - 2.0 - EXT_MAIN, (rule + 1.0, ty + th));
+        self.text(out, aspect, labels[2], (tx + 5.0, ly), FONT_MAIN, colour);
+    }
+
+    fn damage_quad(aspect: f32, tex: TextureId, [x, y, w, h]: [f32; 4], flip: bool, colour: [f32; 4]) -> Sprite {
+        let (pos, size) = Self::place(aspect, x, y, w, h);
+        let (uv_min, uv_max) = if flip { ([0.0, 1.0], [1.0, 0.0]) } else { ([0.0, 0.0], [1.0, 1.0]) };
+        Sprite { texture: tex, pos, size, uv_min, uv_max, color: colour, rotation: 0.0, pivot: [0.5, 0.5], tri: None, corner_colors: None, depth: None }
+    }
+
+    /// Original 120 x 53 car diagram, shared by the HUD and the cockpit display.
+    pub(crate) fn damage_diagram(&self, out: &mut Vec<Sprite>, aspect: f32, zones: &[f32; 10], (bx, by): (f32, f32), high_contrast: bool) {
         const LEVELS: [u32; 10] = [
             0xAA05_8228, 0xAA02_912D, 0xAA00_9B32, 0xAAFF_E100, 0xAAFF_CD05,
             0xAAFF_B405, 0xAAFF_A005, 0xAADC_6E05, 0xAADC_4605, 0xAADC_1905,
         ];
         let tint = |zone: usize| {
             let level = (zones[zone] * 10.0 * 0.01) as i32;
-            if level <= 0 { argb(0x5505_8228) } else { argb(LEVELS[(level as usize - 1).min(9)]) }
+            let mut colour = if level <= 0 { argb(0x5505_8228) } else { argb(LEVELS[(level as usize - 1).min(9)]) };
+            if high_contrast {
+                colour[3] = 1.;
+            }
+            colour
         };
-        let quad = |tex: TextureId, x: f32, y: f32, w: f32, h: f32, flip: bool, colour: [f32; 4]| {
-            let (pos, size) = Self::place(aspect, x, y, w, h);
-            let (uv_min, uv_max) = if flip { ([0.0, 1.0], [1.0, 0.0]) } else { ([0.0, 0.0], [1.0, 1.0]) };
-            Sprite { texture: tex, pos, size, uv_min, uv_max, color: colour, rotation: 0.0, pivot: [0.5, 0.5], tri: None, corner_colors: None, depth: None }
-        };
-        let (bx, by) = (tx + 5.0, ty + 4.0);
         // (car.fsh entry, offset, quad size, zone, mirrored zone and its y offset)
         const PARTS: [(usize, f32, f32, f32, f32, usize, Option<(usize, f32)>); 6] = [
             (3, 2.0, 2.0, 52.0, 13.0, 2, Some((0, 37.0))),
@@ -454,36 +484,15 @@ impl Hud {
         for (entry, gx, gy, w, h, zone, mirror) in PARTS {
             let Some(tex) = self.damage_parts[entry] else { continue };
             let (px, py) = (bx + gx, by + gy);
-            out.push(quad(tex, px, py, w, h, false, tint(zone)));
+            out.push(Self::damage_quad(aspect, tex, [px, py, w, h], false, tint(zone)));
             if let Some((mz, off)) = mirror {
-                out.push(quad(tex, px, py + off - 1.0, w, h, true, tint(mz)));
+                out.push(Self::damage_quad(aspect, tex, [px, py + off - 1.0, w, h], true, tint(mz)));
             }
         }
         if let Some(tex) = self.damage_parts[6] {
-            out.push(quad(tex, bx, by, 120.0, 27.0, false, argb(0xCC00_0000)));
-            out.push(quad(tex, bx, by + 27.0 - 1.0, 120.0, 27.0, true, argb(0xCC00_0000)));
+            out.push(Self::damage_quad(aspect, tex, [bx, by, 120.0, 27.0], false, argb(0xCC00_0000)));
+            out.push(Self::damage_quad(aspect, tex, [bx, by + 27.0 - 1.0, 120.0, 27.0], true, argb(0xCC00_0000)));
         }
-        // the labels over the gauge at `y + 2 + 2·27 + 4`, the gauge 6 px lower plus a label height
-        let label_y = ty + 2.0 + 54.0 + 4.0;
-        let lh = FONT_ITALIC;
-        self.text(out, aspect, labels[0], (tx + 5.0, label_y), lh, self.display());
-        let w100 = self.text_width(labels[1], lh);
-        self.text(out, aspect, labels[1], (tx + tw - 6.0 - w100, label_y), lh, self.display());
-        let gy = label_y + 4.0 + EXT_ITALIC;
-        let mid = tx + (tw / 2.0).trunc();
-        out.push(quad(self.damage_gauge.0, tx + 5.0, gy, mid - tx - 5.0, 6.0, false, [1.0; 4]));
-        out.push(quad(self.damage_gauge.1, mid, gy, tx + tw - 5.0 - mid, 6.0, false, [1.0; 4]));
-        // correct the gauge textures' sampling to run texel centre to texel centre
-        let n = out.len();
-        for s in &mut out[n - 2..] {
-            s.uv_min = [0.25, 0.5];
-            s.uv_max = [0.75, 0.5];
-        }
-        let colour = self.damage_title(over_limit);
-        // ENHANCEMENT E53 (alignment): the title centred under the rule
-        let rule = ty + th - 2.0 - EXT_MAIN - 1.0;
-        let ly = self.top_in(labels[2], FONT_MAIN, ty + th - 2.0 - EXT_MAIN, (rule + 1.0, ty + th));
-        self.text(out, aspect, labels[2], (tx + 5.0, ly), FONT_MAIN, colour);
     }
 
     /// `HTextDamage` (ctor 0x42F900, positions 0x430870, draw 0x430150) — `DAMAGEDISPLAY` 2 "bar graph"

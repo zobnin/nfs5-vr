@@ -28,6 +28,11 @@ mod refl;
 mod readback;
 mod enhanced;
 mod frame;
+mod stereo;
+#[cfg(feature = "quest")]
+mod quest_batch;
+#[cfg(feature = "quest")]
+mod quest_shafts;
 mod fe_sharp;
 mod pipelines;
 mod post;
@@ -89,7 +94,7 @@ pub struct MaterialId(pub(crate) u32);
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GlobalsUniform {
     view_proj: [[f32; 4]; 4],
-    /// the camera's view matrix alone — `R3DSpecularTextureLayer` needs the normal in eye space
+    /// The actual eye view used for depth, fog and shadows.
     view: [[f32; 4]; 4],
     sun_dir: [f32; 4],
     ambient: [f32; 4],
@@ -141,6 +146,9 @@ struct GlobalsUniform {
     near_box: [[f32; 4]; 4],
     /// ENHANCEMENT E49: each face's eye (`.xyz`; the faces are drawn a few a frame as the car moves), `[6]` the newest
     near_eye: [[f32; 4]; 7],
+    right_view: [[f32; 4]; 4],
+    right_pos: [f32; 4],
+    specular_view: [[f32; 4]; 4],
 }
 
 /// ENHANCEMENT E18: a spark's colour is multiplied by this (the hot core of its ramp ends well above 1, over the bloom's threshold).
@@ -196,6 +204,12 @@ struct GpuMesh {
     index_offset: u64,
     index_len: u64,
     index_count: u32,
+    /// Damage or animation can separate vertices that coincided at upload.
+    #[cfg(feature = "quest")]
+    original_indices: Option<Box<[u32]>>,
+    /// Current local indices for the Quest multiview stream. Empty for ineligible meshes.
+    #[cfg(feature = "quest")]
+    batch_indices: Box<[u16]>,
     /// The vertex and the index buffer's serial ([`Core::buffer_serial`]): the meshes of one arena
     /// share theirs, so a draw that moves to another mesh of the same arena binds nothing
     vb_serial: u32,
@@ -242,6 +256,10 @@ impl GpuMesh {
             vb_serial: serial,
             ib_serial: serial,
             writes: 0,
+            #[cfg(feature = "quest")]
+            original_indices: None,
+            #[cfg(feature = "quest")]
+            batch_indices: Box::default(),
             bounds,
             shape,
             alpha_one,
@@ -317,6 +335,10 @@ impl GpuMesh {
             vb_serial: serial,
             ib_serial: serial,
             writes: 0,
+            #[cfg(feature = "quest")]
+            original_indices: None,
+            #[cfg(feature = "quest")]
+            batch_indices: Box::default(),
             bounds,
             shape: csm::MeshShape::default(),
             alpha_one,
@@ -339,6 +361,10 @@ impl GpuMesh {
             vb_serial: serial,
             ib_serial: serial,
             writes: 0,
+            #[cfg(feature = "quest")]
+            original_indices: None,
+            #[cfg(feature = "quest")]
+            batch_indices: Box::default(),
             bounds: ([0.0; 3], 0.0),
             shape: csm::MeshShape::default(),
             alpha_one: true,
@@ -454,8 +480,7 @@ struct GpuMaterial {
     alpha_blend: bool,
     blend_pair: u8,
     device_states: bool,
-    /// the address-mode half of the index into `samplers` (`clamp_u | clamp_v << 1`)
-    sampler: usize,
+    sampler: materials::MaterialSampler,
     /// Thrash state 8, `MIPMAPLODBIAS` (`RE/notes/thrash.md` §7)
     lod_bias: f32,
     cull_back: bool,
@@ -507,6 +532,12 @@ impl SamplerSpec {
     }
 
     fn build(self, device: &wgpu::Device, label: &str) -> wgpu::Sampler {
+        // Keep the full source level on cars, instruments and other non-track surfaces.
+        let spec = if crate::quest_active() { self.level0() } else { self };
+        spec.create(device, label)
+    }
+
+    fn create(self, device: &wgpu::Device, label: &str) -> wgpu::Sampler {
         let mode = |c: bool| if c { wgpu::AddressMode::ClampToEdge } else { wgpu::AddressMode::Repeat };
         device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some(label),
@@ -531,6 +562,16 @@ fn make_scene_sampler(device: &wgpu::Device, clamp_u: bool, clamp_v: bool, mip: 
 }
 
 pub(crate) struct Core {
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub(crate) quest: Option<crate::quest::Race>,
+    #[cfg(feature = "quest")]
+    eye: Option<crate::quest_pose::View>,
+    #[cfg(feature = "quest")]
+    stereo: Option<stereo::Stereo>,
+    #[cfg(feature = "quest")]
+    quest_shafts: quest_shafts::Cache,
+    #[cfg(feature = "quest")]
+    pub(crate) preview: Option<[crate::quest_pose::View; 2]>,
     /// PLATFORM GLUE (Android): the instance and the window, for a new surface after the background (`recreate_surface`)
     #[cfg(target_os = "android")]
     android_surface: (wgpu::Instance, Arc<Window>),
@@ -567,6 +608,8 @@ pub(crate) struct Core {
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     headlight_map_buf: wgpu::Buffer,
+    #[cfg(feature = "quest")]
+    head_mask: wgpu::TextureView,
     proj_tex: Option<TextureId>,
     head_tex: Option<TextureId>,
     sky_bgs: Vec<Option<wgpu::BindGroup>>,
@@ -816,6 +859,10 @@ const SET_SHIFT: usize = 20;
 /// One item's draw as `encode_frame`'s walk ([`Core::bucket_items`]) records it, for every pass of the frame that draws it.
 #[derive(Clone, Copy)]
 struct ItemDraw {
+    /// Original scene index. A culled Quest pass can pack the GPU instances.
+    source: u32,
+    #[cfg(feature = "quest")]
+    batch: Option<quest_batch::Batch>,
     /// the pipeline without depth writes (a `FakeSort` item's first draw) and the one it draws with
     plain: pipelines::PipelineKey,
     group: pipelines::PipelineKey,
@@ -831,6 +878,8 @@ struct ItemDraw {
 }
 
 struct Run {
+    #[cfg(feature = "quest")]
+    batch: Option<quest_batch::Batch>,
     first: u32,
     count: u32,
     pipeline: usize,
@@ -848,7 +897,7 @@ struct Run {
 /// of the one original texture whose twin changed, and a material's own texture is never a twin's
 /// (recycled) slot.
 fn bind_key(m: &GpuMaterial, point: bool) -> u64 {
-    m.texture.0 as u64 | (m.env.0 as u64) << 28 | (m.sampler as u64) << 56 | (point as u64) << 60
+    m.texture.0 as u64 | (m.env.0 as u64) << 28 | m.sampler.key() << 56 | (point as u64) << 60
 }
 
 /// The section map an item's sky-map pass samples, by its material's bucket.

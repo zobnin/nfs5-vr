@@ -566,11 +566,12 @@ pub(crate) fn build(m: &mut Model, fonts: &mut Fonts, anim: &mut Anim, w: f32, h
 
 fn button_label(l: Lang, b: Btn) -> &'static str {
     match b {
-        Btn::PickFile => tr(l, "Choose file (ZIP or ISO)", "Выбрать файл (ZIP или ISO)"),
+        Btn::PickFile => tr(l, "File (ZIP, ISO, BIN)", "Файл (ZIP, ISO, BIN)"),
         Btn::PickFolder => tr(l, "Choose game folder", "Выбрать папку с игрой"),
         Btn::Receive => tr(l, "Receive over the network", "Принять по сети"),
         Btn::Quit => tr(l, "Quit", "Выйти"),
         Btn::Cancel => tr(l, "Cancel", "Отмена"),
+        Btn::Start if super::quest_installer() => tr(l, "Back to launcher", "В лаунчер"),
         Btn::Start => tr(l, "Start the game", "Запустить игру"),
     }
 }
@@ -652,8 +653,8 @@ fn home(c: &mut Canvas, m: &Model, wanted: &[Btn], rects: &mut [[f32; 4]], x0: f
     let help = if m.pick_file || m.pick_dir || m.drop {
         tr(
             l,
-            "OpenUnleashed does not include the game's data. Bring your own copy of Need for Speed: Porsche Unleashed: pick a ZIP, an ISO image or the game folder on this device, or send it from a computer over the network.",
-            "OpenUnleashed не содержит данных игры. Нужна ваша собственная копия Need for Speed: Porsche Unleashed: выберите ZIP, образ ISO или папку с игрой на этом устройстве либо отправьте её с компьютера по сети.",
+            "OpenUnleashed does not include the game's data. Bring your own copy of Need for Speed: Porsche Unleashed: select the installed folder, ZIP or disc image (ISO or BIN). For BIN/CUE choose BIN. You can also send files from a computer.",
+            "OpenUnleashed не содержит данных игры. Нужна ваша собственная копия Need for Speed: Porsche Unleashed: выберите папку, ZIP или образ диска (ISO или BIN). Для BIN/CUE выберите BIN. Можно передать файлы по сети.",
         )
     } else {
         tr(
@@ -667,7 +668,7 @@ fn home(c: &mut Canvas, m: &Model, wanted: &[Btn], rects: &mut [[f32; 4]], x0: f
         "On the computer: run send_to_device from the OpenUnleashed archive, then press \"Receive over the network\" here and type the code.",
         "На компьютере: запустите send_to_device из архива OpenUnleashed, затем нажмите «Принять по сети» здесь и введите код.",
     );
-    let drop = tr(l, "On a computer you can also drag a ZIP, an ISO image or the game folder onto this window.", "На компьютере можно также перетащить в это окно ZIP, образ ISO или папку с игрой.");
+    let drop = tr(l, "On a computer you can also drag a ZIP, an ISO or BIN image or the game folder onto this window.", "На компьютере можно также перетащить в это окно ZIP, образ ISO или BIN либо папку с игрой.");
     let kick = up(tr(l, "No game data found", "Данные игры не найдены"));
     let klh = c.lh(24.0, Face::Label);
     let mut text = format!("{help}\n\n{how}");

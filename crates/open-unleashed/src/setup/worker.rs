@@ -108,7 +108,9 @@ pub(crate) fn start_receive(dest: PathBuf, device: String, tx: Sender<Msg>) -> W
         if free < MIN_FREE && !nfs_transfer::install::staging_dir(&dest).exists() {
             return send(Msg::Failed(Fail::NoSpace { need: MIN_FREE, have: free }));
         }
-        let mut rx = match Receiver::bind(ReceiverConfig::new(&dest, &device)) {
+        let mut config = ReceiverConfig::new(&dest, &device);
+        config.preserve_installed = super::quest_installer();
+        let mut rx = match Receiver::bind(config) {
             Ok(r) => r,
             Err(e) => return send(Msg::Failed(classify(&e, Some(free)))),
         };
@@ -174,6 +176,11 @@ pub(crate) fn start_import(path: PathBuf, cleanup: Option<PathBuf>, dest: PathBu
                 _ => nfs_transfer::dataset::open_any(&path),
             }
             .map_err(|e| classify(&e, None))?;
+            let src = if super::quest_installer() {
+                nfs_transfer::dataset::with_installed(src, &dest).map_err(|e| classify(&e, None))?
+            } else {
+                src
+            };
             let rep = nfs_transfer::dataset::validate(&*src);
             if !rep.is_ok() {
                 tracing::warn!(source = src.describe(), files = rep.files, errors = rep.errors.join("; "), "setup: the picked set is not complete");

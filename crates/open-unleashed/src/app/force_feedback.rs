@@ -1,7 +1,7 @@
 //! Force feedback: the original's producers ([`nfs_physics::force_feedback`], read to the
 //! instruction, `RE/notes/force-feedback.md`) wired to the race loop, and the one place where their
 //! DirectInput effect parameters are **approximated** onto what the rumble backend can drive (a pad's two rumble
-//! motors, [`nfs_input::ff`]). The producers' output never reaches the simulation.
+//! motors, [`nfs_input::ff`], or OpenXR Touch pulses via [`touch_effect`]). The producers' output never reaches the simulation.
 //!
 //! What is the original's: when the driver runs (every Sc32 tick, before the player's physics
 //! step, 0x4121B0 / 0x4123E0), which effect gets which parameters (`FfCommand`), the five `FF.*`
@@ -107,6 +107,13 @@ impl App {
     pub(crate) fn ff_arm(&mut self) {
         let _ = self.gamepads.take_ff_hotplug();
         self.gamepads.rumble_stop_all();
+        self.gamepads.controller_pulse = None;
+        if nfs_renderer::quest_active() {
+            let levels = self.ff_levels();
+            tracing::info!(?levels, "force feedback: OpenXR Touch");
+            self.ff = Some(ForceFeedback::new(true, false));
+            return;
+        }
         // A1: a device with SDL haptic effects first (0x411D20 creates the four effects and sets the
         // device gain from `FF.TotalVolume`, 0x5333A0), else a pad's rumble
         let total = self.ff_levels().total;
@@ -178,8 +185,43 @@ pub(crate) fn di_call(c: &FfCommand) -> DiCall {
     }
 }
 
-/// Send the platform calls to the armed haptic device, or map them onto the pad's rumble (A2).
+// Keep the original jolt law and re-arm window. A Touch actuator needs a
+// perceptible minimum for the 500 us landing event. Give changes in the
+// road effect a short pulse, without a continuous engine or spring buzz.
+fn touch_effect(pending: &mut Option<nfs_input::gamepad::ControllerPulse>, command: FfCommand, total: i32) {
+    use nfs_input::gamepad::ControllerPulse;
+    match command {
+        FfCommand::Jolt { magnitude, duration_us, direction, gain, .. } => {
+            let strength = pad_level(magnitude, gain, total) * 0.8;
+            let (left, right) = jolt_split(strength, direction);
+            if strength > 0.0 {
+                *pending = Some(ControllerPulse {
+                    hands: [left, right],
+                    duration_ms: (duration_us / 1000).clamp(40, 500) as u32,
+                    impact: true,
+                });
+            }
+        }
+        FfCommand::Periodic { effect: FfEffect::Road, magnitude, gain, .. } => {
+            let strength = pad_level(magnitude, gain, total) * 0.45;
+            if strength > 0.0 && !pending.is_some_and(|p| p.impact) {
+                *pending = Some(ControllerPulse { hands: [strength; 2], duration_ms: 32, impact: false });
+            }
+        }
+        FfCommand::Stop(FfEffect::Collision) => *pending = None,
+        FfCommand::Stop(FfEffect::Road) if !pending.is_some_and(|p| p.impact) => *pending = None,
+        _ => {}
+    }
+}
+
+/// Send the platform calls to Touch, the armed haptic device or the pad's rumble (A2).
 pub(crate) fn ff_output(pads: &mut nfs_input::gamepad::Gamepads, cmds: &[FfCommand], total: i32) {
+    if nfs_renderer::quest_active() {
+        for &c in cmds {
+            touch_effect(&mut pads.controller_pulse, c, total);
+        }
+        return;
+    }
     if pads.haptic_armed() {
         for c in cmds {
             pads.haptic_call(&di_call(c));
@@ -364,6 +406,31 @@ mod tests {
 
     fn jolt(magnitude: i32, duration_us: i32) -> FfCommand {
         FfCommand::Jolt { magnitude, duration_us, direction: 0, attack_level: 0, attack_time: 0, fade_level: 0, fade_time: 0, gain: 50 }
+    }
+
+    #[test]
+    fn touch_prioritises_impacts_and_does_not_sustain_an_engine_buzz() {
+        let mut pulse = None;
+        let wave = |effect| FfCommand::Periodic { effect, magnitude: 4000, gain: 50, hz: 10, period_us: 100_000 };
+        touch_effect(&mut pulse, wave(FfEffect::Engine), 50);
+        touch_effect(&mut pulse, jolt(10000, 500), 0);
+        assert!(pulse.is_none());
+        touch_effect(&mut pulse, wave(FfEffect::Road), 50);
+        let road = pulse.unwrap();
+        assert!(road.duration_ms < 50 && road.hands[0] > 0. && !road.impact);
+        for dir in [45, 315] {
+            let mut hit = jolt(10000, 150_000);
+            if let FfCommand::Jolt { direction, .. } = &mut hit { *direction = dir; }
+            touch_effect(&mut pulse, hit, 50);
+            touch_effect(&mut pulse, wave(FfEffect::Road), 50);
+            let p = pulse.unwrap();
+            assert!(p.impact && p.duration_ms == 150);
+            assert_eq!(p.hands[1] > p.hands[0], dir == 45);
+        }
+        touch_effect(&mut pulse, jolt(10000, 500), 50);
+        assert_eq!(pulse.unwrap().duration_ms, 40);
+        touch_effect(&mut pulse, FfCommand::Stop(FfEffect::Collision), 50);
+        assert!(pulse.is_none());
     }
 
     /// ISS8-PAD: no engine rumble on a pad at any rpm; the jolt is the original's law (¼ at 50 / 50) with the

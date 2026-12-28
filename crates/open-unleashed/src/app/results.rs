@@ -650,7 +650,7 @@ mod race_number_tests {
             eprintln!("skipping: original game data not found");
             return;
         };
-        let catalog = nfs_formats::fedata::parse_car_catalog(&std::fs::read(paths.fe_data().join("Data").join("nfs5.car")).unwrap()).unwrap();
+        let catalog = nfs_formats::fedata::parse_car_catalog(&std::fs::read(paths.fe_table("nfs5.car")).unwrap()).unwrap();
         let strings = nfs_formats::locale::Strings::default();
         let per_table: Vec<nfs_formats::career::Personality> = Vec::new();
         for decal in [-1, 0, 37, 98] {

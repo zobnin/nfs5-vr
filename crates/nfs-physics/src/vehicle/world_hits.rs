@@ -108,7 +108,7 @@ impl Vehicle {
             // 0x4940F0…0x4941EC: the magnitude `WallImpulse` answers with is `j` for a hit
             // (`speedEst/8 ≤ j`) and `speedEst/12` (`[0x5B49B0]`) for a scrape, `speedEst` being
             // `car+0x35C` from before the impulse
-            let speed_est = self.horizontal_speed();
+            let speed_est = self.speed_est;
             let scrape = speed_est * 0.125 > j;
             let mag = if scrape { speed_est * (1.0 / 12.0) } else { j };
             self.last_wall_scrape = scrape;
@@ -200,7 +200,7 @@ impl Vehicle {
                 // a drive-through object (`BUSH`): above 2 m/s (`car+0x35C`, 0x498ED7…0x498EE8) the
                 // event 0x6000F at 15 (0x498EF6…0x498F1A) and no push
                 3 => {
-                    if self.horizontal_speed() > 2.0 {
+                    if self.speed_est > 2.0 {
                         self.impact = self.impact.max(15.0);
                         // 0x498EF6: `car+0x430 = 15`, the word `0x6000F`
                         self.contact_mag = 15.0;
@@ -263,7 +263,7 @@ impl Vehicle {
         if reach + radius <= dist {
             return false;
         }
-        if self.horizontal_speed() > 5.0 && self.velocity.normalize_or_zero().dot(n) > 0.5 && dist < 0.75 {
+        if self.speed_est > 5.0 && dot_x87_wide(x87::normalize_x87(self.velocity), n) > 0.5 && dist < 0.75 {
             n = -n;
         }
         let a = c + n * radius;
@@ -286,7 +286,7 @@ impl Vehicle {
         let (f, r) = (self.orientation.row(2) * self.half_extents.z, self.orientation.row(0) * self.half_extents.x);
         let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
         let p = [flat(self.position + f - r), flat(self.position + f + r), flat(self.position - f - r), flat(self.position - f + r)];
-        let limit = (self.horizontal_speed() * 0.125).max(0.1);
+        let limit = (self.speed_est * 0.125).max(0.1);
         let mut best_depth = 999.0f32;
         let mut contact: Option<(Vec3, Vec3)> = None;
         let mt = self.orientation.transpose();
@@ -354,29 +354,30 @@ impl Vehicle {
     /// 0x493F10 and PostHit 0x493E40 as the wall collider has them; past 10 `Damage(…, zone, 1)`
     /// with the zone from `z = n·fwd`, `x = n·right` (0x4985A7…0x49867A).
     fn solid_hit(&mut self, n: Vec3, a: Vec3, b: Vec3) {
-        let m = n * (a - b).dot(n);
+        let m = n * x87::dot_x87(a - b, n);
         self.position += m;
         for w in &mut self.wheels {
             w.world_pos.x += m.x;
             w.world_pos.z += m.z;
         }
-        let old = self.horizontal_speed();
-        let vclose = -self.velocity.dot(n);
-        let mut impact = (3.0 * vclose).abs();
+        // 0x498495…0x498575: the speed cap uses the last stored estimate. Only
+        // the x component of the new velocity is reloaded before forming the divisor.
+        let vclose = -dot_x87_wide(self.velocity, n);
+        let mut impact = (3.0 * vclose).abs() as f32;
+        let z = (f64::from(m.z) * 32.0 + f64::from(self.velocity.z)).abs();
         self.velocity += m * 32.0;
-        let new = self.horizontal_speed();
-        if new > 0.0 {
-            let k = old / new;
-            if k < 1.0 {
-                self.velocity *= k;
-                impact *= k;
-            }
+        let x = f64::from(self.velocity.x.abs());
+        let new = x.max(z) + 0.25 * x.min(z);
+        if new > f64::from(self.speed_est) {
+            let k = (f64::from(self.speed_est) / new) as f32;
+            self.velocity *= k;
+            impact *= k;
         }
-        self.wall_spin(vclose, n);
+        self.wall_spin(vclose as f32, n);
         self.post_hit();
         self.impact = self.impact.max(impact);
         if impact > 10.0 {
-            let (z, x) = (n.dot(self.orientation.row(2)), n.dot(self.orientation.row(0)));
+            let (z, x) = (x87::dot_x87(n, self.orientation.row(2)), x87::dot_x87(n, self.orientation.row(0)));
             let zone = if z < -0.95 {
                 1
             } else if z > 0.95 {
@@ -401,6 +402,19 @@ impl Vehicle {
 #[cfg(test)]
 mod wall_spin_tests {
     use super::*;
+
+    #[test]
+    fn solid_prop_caps_the_response_to_the_stored_speed() {
+        let specs = tests::specs_993();
+        let mut v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.75, 0.3);
+        v.speed_est = 1.25;
+        v.velocity = -2.0 * Vec3::X;
+        v.solid_hit(Vec3::X, 0.125 * Vec3::X, Vec3::ZERO);
+        // 0x498380 with the values above includes PostHit's final 0.998 multiplier.
+        assert_eq!(v.velocity, Vec3::X * 1.247_500_1);
+        assert_eq!(v.impact, 3.75);
+        assert_eq!(v.speed_est, 1.247_500_1);
+    }
 
     /// `WallSpin` 0x493F10 on the state logged live at its entry (alps, game tick 858 of the
     /// traced launch, `REFERENCE-2026-10-22-PA-TRACE.md`: `j` 5.1848, `n` (0.98412, 0, −0.17750), the physics frame `car+0x490`,

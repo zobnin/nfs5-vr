@@ -347,6 +347,8 @@ impl MenuHold {
 /// Current logical input state, updated from window events and sampled once per tick.
 #[derive(Debug, Default, Clone)]
 pub struct InputState {
+    /// Tracked controllers supply continuous steering, throttle and brake without SDL bindings.
+    pub cockpit_axes: Option<[f32; 3]>,
     /// the actions held / pressed since the last tick, one bit each by `Action as u8`
     held: u64,
     pressed: u64,
@@ -582,6 +584,7 @@ impl InputState {
     /// PORT-DEVIATION D44 (PAD-HANG): while a key holds a side of an axis-bound control (its default
     /// key beside the pad, [`key_changed`](Self::key_changed)) that control is ramped as a key's is.
     pub fn ramps(&self) -> (bool, bool, bool) {
+        if self.cockpit_axes.is_some() { return (false, false, false); }
         let digital = |a: Action| self.binding_of(a).is_none_or(|b| b.kind_class() != bindings::BindingKind::Axis);
         let key = |a: Action| self.held_by_press(a);
         (
@@ -599,6 +602,7 @@ impl InputState {
     /// −1..1 steering: through the bindings — a pad-bound side in proportion, a key full lock.
     /// *(PAD-MODERN, D44: a pad no binding reads no longer steers through the port's fixed map.)*
     pub fn steer(&self) -> f32 {
+        if let Some(axes) = self.cockpit_axes { return axes[0]; }
         // the packer's steering, `(C1_RIGHT − C1_LEFT) / 4` (0x412F39), when a pad control is bound
         // to either side; handed on doubled, in the −1…1 where 126 is full lock
         //
@@ -613,6 +617,7 @@ impl InputState {
         (self.held(Action::SteerRight) as i32 - self.held(Action::SteerLeft) as i32) as f32
     }
     pub fn throttle(&self) -> f32 {
+        if let Some(axes) = self.cockpit_axes { return axes[1]; }
         // `C1_GAS / 2`, capped at 0x7E (0x412F66, 0x412F9A)
         // a pad-bound pedal and its default key beside it (D44, PAD-HANG): the larger of the two
         if self.pad_bound(Action::Throttle) {
@@ -621,6 +626,7 @@ impl InputState {
         self.held(Action::Throttle) as i32 as f32
     }
     pub fn brake(&self) -> f32 {
+        if let Some(axes) = self.cockpit_axes { return axes[2]; }
         // `C1_BRAKE / 2`, capped at 0x7E (0x412F89, 0x412FB0)
         if self.pad_bound(Action::Brake) {
             return (self.pedal(Action::Brake) / 2).min(0x7E) as f32 / 126.0;
@@ -636,6 +642,7 @@ impl InputState {
     /// pending press. PORT-DEVIATION D17 (PORT-DEVIATIONS.md): the release events of keys / modifiers
     /// held at that moment never arrive (macOS: Cmd+Shift+5 leaves Cmd / Shift "down").
     pub fn release_all(&mut self) {
+        self.cockpit_axes = None;
         self.held = 0;
         self.pressed = 0;
         self.keys_down.clear();
@@ -1374,6 +1381,15 @@ mod tests {
         assert!(st.steer() < 0.0, "the key's full left against the stick's half right: {}", st.steer());
         st.key_changed(KeyCode::ArrowUp, ElementState::Released);
         assert_eq!(st.throttle(), pad_gas);
+    }
+
+    #[test]
+    fn cockpit_input_is_analog_and_releases_on_focus_loss() {
+        let mut state = InputState { cockpit_axes: Some([-0.25, 0.875, 0.125]), ..Default::default() };
+        assert_eq!((state.steer(), state.throttle(), state.brake()), (-0.25, 0.875, 0.125));
+        assert_eq!(state.ramps(), (false, false, false));
+        state.release_all();
+        assert_eq!((state.steer(), state.throttle(), state.brake()), (0.0, 0.0, 0.0));
     }
 
     /// PAD-HANG (D44): a default key another row is bound to belongs to that row.

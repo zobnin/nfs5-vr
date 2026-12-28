@@ -3,7 +3,7 @@
 //! The same class runs the device's receive screen and the desktop `--receive`. It only ever writes into the staging
 //! folder beside the destination; the files reach the destination through [`crate::install::finish_install`].
 
-use crate::dataset::{OPTIONAL_ROOT_FILES, Report, TOP_DIRS};
+use crate::dataset::{DirSource, OPTIONAL_ROOT_FILES, Report, Source, TOP_DIRS};
 use crate::install::{finish_install, join_rel, staging_dir};
 use crate::wire::{COMPLETE, FrameReader, MAX_WRONG_CODES, ManifestEntry, Msg, PROTOCOL_VERSION, auth_digest, write_msg};
 use crate::{CancelToken, DEFAULT_PORT, Error, Meter, Phase, Progress, Result, random_u64};
@@ -31,11 +31,13 @@ pub struct ReceiverConfig {
     pub port: u16,
     /// how long a silent sender is waited for
     pub idle_timeout: Duration,
+    /// Keep installed game files absent from a complete incoming dataset.
+    pub preserve_installed: bool,
 }
 
 impl ReceiverConfig {
     pub fn new(dest: impl Into<PathBuf>, device_name: impl Into<String>) -> Self {
-        Self { dest: dest.into(), device_name: device_name.into(), port: 0, idle_timeout: Duration::from_secs(30) }
+        Self { dest: dest.into(), device_name: device_name.into(), port: 0, idle_timeout: Duration::from_secs(30), preserve_installed: false }
     }
 }
 
@@ -50,7 +52,7 @@ pub enum Event {
     SenderConnected { peer: SocketAddr, name: String },
     /// a sender tried a wrong code
     WrongCode { tries_left: u32 },
-    /// the manifest arrived; `already_there` bytes of it are in the staging folder from an earlier try
+    /// totals for staging, including local files to preserve; `already_there` bytes can be resumed
     Manifest { files: usize, bytes: u64, already_there: u64 },
     Progress(Progress),
     /// a transfer ended without installing (cut connection, cancel of the sender, bad code ...); the receiver keeps
@@ -289,6 +291,13 @@ impl Receiver {
                 return Err(e);
             }
         };
+        let extra = if self.cfg.preserve_installed && self.cfg.dest.try_exists()? {
+            Some(DirSource::supplement(&self.cfg.dest, manifest.iter().map(|e| e.path.as_str()))?)
+        } else {
+            None
+        };
+        let files = manifest.len() + extra.as_ref().map_or(0, |s| s.files().len());
+        let bytes = total.saturating_add(extra.as_ref().map_or(0, Source::total_bytes));
         let staging = staging_dir(&self.cfg.dest);
         std::fs::create_dir_all(&staging)?;
         let mut progress_cb = |p: &Progress| emit(Event::Progress(p.clone()));
@@ -296,8 +305,8 @@ impl Receiver {
         let plan = self.make_plan(&staging, &manifest, &mut meter, cancel)?;
         let already: u64 = plan.iter().zip(&manifest).map(|(&h, e)| if h == COMPLETE { e.size } else { h }).sum();
         write_msg(out, &Msg::Plan(plan.clone()))?;
-        emit(Event::Manifest { files: manifest.len(), bytes: total, already_there: already });
-        meter.phase(Phase::Copying, manifest.len(), total);
+        emit(Event::Manifest { files, bytes, already_there: already });
+        meter.phase(Phase::Copying, files, bytes);
         meter.skip_bytes(already);
 
         // data
@@ -385,7 +394,7 @@ impl Receiver {
         }
 
         // validate and install
-        match finish_install(&staging, &self.cfg.dest, &mut meter, cancel) {
+        match finish_install(&staging, &self.cfg.dest, extra.as_ref(), &mut meter, cancel) {
             Ok(report) => {
                 // the data is in place: a sender that has gone away meanwhile does not change that
                 let _ = write_msg(out, &Msg::Installed { ok: true, message: String::new() });

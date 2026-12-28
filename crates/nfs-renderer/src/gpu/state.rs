@@ -21,6 +21,7 @@ pub(super) struct Samplers {
     /// `aniso_clamp` (rebuilt when the level changes)
     pub(super) aniso: [wgpu::Sampler; 4],
     pub(super) aniso_clamp: u16,
+    pub(super) track: Option<[wgpu::Sampler; 4]>,
     /// the adapter's `ANISOTROPIC_FILTERING` (downlevel flag); without it E2 still gives the
     /// generated mips and trilinear, with the clamp at 1
     pub(super) aniso_supported: bool,
@@ -151,13 +152,13 @@ pub(super) struct Resources {
 /// The mesh pipelines: the current set, the sets built so far by key, the per-class variants, the shader modules they are built from.
 pub(super) struct PipelineCache {
     /// the mesh pipelines of the set the frame draws with, by [`pipelines::PipelineKey::index`]
-    pub(super) pipelines: Vec<wgpu::RenderPipeline>,
+    pub(super) pipelines: Arc<[wgpu::RenderPipeline]>,
     /// ENHANCEMENT E1 / E7: every set built (key: the sample count, | [`HDR_KEY`] for the float set, the shader's parts above
     /// bit 16; 1 = master's 66), kept so a switch back is free
-    pub(super) sets: std::collections::HashMap<u64, Vec<wgpu::RenderPipeline>>,
+    pub(super) sets: std::collections::HashMap<u64, Arc<[wgpu::RenderPipeline]>>,
     /// PERF (PERF-B): the sets of item variants 1..=3 (`classes::feat::SURFACE` / `EFFECT` parts, `ensure_pipelines`; empty =
     /// the variant draws with an earlier set, `var_set`); variant 0 is `pipelines`
-    pub(super) vars: [Vec<wgpu::RenderPipeline>; super::fill::ItemVariant::COUNT - 1],
+    pub(super) vars: [Option<Arc<[wgpu::RenderPipeline]>>; super::fill::ItemVariant::COUNT - 1],
     /// PERF (PERF-D): the keys of the sets the four item variants draw with (the wanted ones, or their stand-ins while those
     /// are built)
     pub(super) cur: [u64; super::fill::ItemVariant::COUNT],

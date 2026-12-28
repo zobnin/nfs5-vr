@@ -24,18 +24,15 @@ pub fn enabled() -> bool {
 }
 
 /// The switches at start and how they were chosen: `NFS_ENH` over the stored file over the default
-/// (every entry at its default level).
+/// for this device. Only an explicit override suppresses saving the player's view.
 pub fn load() -> (Enhancements, Mode) {
     let env = std::env::var("NFS_ENH").ok();
     let file = read_file();
     let r = load_with(env.as_deref(), file.as_deref());
-    // ENH-LITE: neither a list in the environment nor a stored file = the first run (or a player who never
-    // touched the panel): the set is still the full defaults here, the GPU class is not known yet; the
-    // renderer's start-up decides ([`auto_pending`], `app::session`). Nothing is written.
+    // On other platforms the first run can still adapt the defaults to the GPU.
     let env_chosen = env.as_deref().is_some_and(|v| !v.trim().is_empty());
-    if !env_chosen && file.is_none() {
-        AUTO_PENDING.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Quest has its own Defaults preset. A desktop GPU probe would override it.
+    AUTO_PENDING.store(!nfs_renderer::quest_active() && !env_chosen && file.is_none(), std::sync::atomic::Ordering::Relaxed);
     // ENH-VIEW: the original-look view kept from the last run, only for the player's own stored set (an `NFS_ENH` list is a
     // scripted / command-line choice: it neither reads nor writes the view)
     STORED_VIEW.store(!env_chosen && file.as_deref().is_some_and(parse_view), std::sync::atomic::Ordering::Relaxed);
@@ -111,7 +108,7 @@ pub(crate) fn load_with(env: Option<&str>, file: Option<&str>) -> (Enhancements,
             None => tracing::warn!(value = %v, "NFS_ENH: empty value ignored"),
         }
     }
-    (file.map(parse_file).unwrap_or_else(Enhancements::all), Mode::Normal)
+    (file.map(parse_file).unwrap_or_else(Enhancements::preset_defaults), Mode::Normal)
 }
 
 /// `enhancements.json` — in `NFS5_SAVE_DIR` when that is set (a scripted run owns its directory
@@ -131,6 +128,10 @@ fn read_file() -> Option<String> {
 /// {"E1": true, …}}` reads too (`true` = the entry's default level, `false` = off), and so does a
 /// boolean in `levels`. A token the file does not name is at its default.
 pub fn parse_file(text: &str) -> Enhancements {
+    parse_for_device(text, nfs_renderer::quest_active())
+}
+
+fn parse_for_device(text: &str, quest: bool) -> Enhancements {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else { return Enhancements::all() };
     let Some(map) = v.get("levels").or_else(|| v.get("switches")).and_then(|s| s.as_object()) else { return Enhancements::all() };
     let stored = |v: &serde_json::Value| match v {
@@ -154,6 +155,9 @@ pub fn parse_file(text: &str) -> Enhancements {
                 EnhancementStored::Level(2) if k == "E8" && version < 5 => EnhancementStored::Level(1),
                 // ENHANCEMENT E41 (file version 7): the textures are off / on now; every older level above 0 (x2, x4, the first «новые») is on
                 EnhancementStored::Level(l @ 2..) if k == "E41" && version < 7 => EnhancementStored::Level(l.min(1)),
+                // Quest used Strong for every car. Keep Off and allow a new
+                // manual Strong selection to survive subsequent launches.
+                EnhancementStored::Level(2) if quest && k == "E42" && version < 8 => EnhancementStored::Level(1),
                 s => s,
             }))
         }),
@@ -167,8 +171,28 @@ pub fn parse_file(text: &str) -> Enhancements {
     set
 }
 
-/// The stored form: `{"version": 7, "levels": {"E1": 2, …}}` (3: E34's levels renumbered; 4: the upscaler choice E38, see `parse_file`;
-/// 5: E8's levels are the clear coat's; 6: E41's levels were original / x2 / x4; 7: E41 is off / on).
+#[test]
+fn quest_moves_old_strong_rounding_to_soft_once() {
+    let old = r#"{"version":7,"levels":{"E42":2,"E5":3,"E13":2},"view":"original"}"#;
+    let mut custom = parse_for_device(old, false);
+    assert_eq!(custom.level(E42), 2);
+    custom.set_level(E42, 1);
+    assert_eq!(parse_for_device(old, true), custom);
+    for level in 0..=2 {
+        custom.set_level(E42, level);
+        let saved = file_text_view(&custom, true);
+        assert_eq!(parse_for_device(&saved, true), custom);
+        assert!(parse_view(&saved));
+        if level < 2 {
+            let previous = format!(r#"{{"version":7,"levels":{{"E42":{level}}}}}"#);
+            assert_eq!(parse_for_device(&previous, true).level(E42), level);
+        }
+    }
+}
+
+/// The stored form: `{"version": 8, "levels": {"E1": 2, …}}` (3: E34's levels renumbered; 4: the upscaler choice E38, see `parse_file`;
+/// 5: E8's levels are the clear coat's; 6: E41's levels were original / x2 / x4; 7: E41 is off / on;
+/// 8: previously stored Quest Strong rounding becomes Soft).
 pub fn file_text(e: &Enhancements) -> String {
     file_text_view(e, false)
 }
@@ -178,9 +202,9 @@ pub fn file_text(e: &Enhancements) -> String {
 pub fn file_text_view(e: &Enhancements, original_view: bool) -> String {
     let levels: serde_json::Map<String, serde_json::Value> = e.pairs_in(ENHANCEMENT_REGISTRY).into_iter().map(|(k, l)| (k.to_string(), l.into())).collect();
     let v = if original_view {
-        serde_json::json!({ "version": 7, "view": VIEW_ORIGINAL, "levels": levels })
+        serde_json::json!({ "version": 8, "view": VIEW_ORIGINAL, "levels": levels })
     } else {
-        serde_json::json!({ "version": 7, "levels": levels })
+        serde_json::json!({ "version": 8, "levels": levels })
     };
     serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
 }

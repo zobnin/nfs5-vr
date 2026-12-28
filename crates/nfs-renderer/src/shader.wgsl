@@ -51,6 +51,9 @@ struct Globals {
     near: vec4<f32>,
     near_box: array<vec4<f32>, 4>,
     near_eye: array<vec4<f32>, 7>,
+    right_view: mat4x4<f32>,
+    right_pos: vec4<f32>,
+    specular_view: mat4x4<f32>,
 };
 @group(0) @binding(B_GLOBALS) var<uniform> globals: Globals;
 // `night.psh`'s `nght`, 128 × 128 bytes packed four to a u32
@@ -59,6 +62,9 @@ struct Globals {
 @group(0) @binding(B_PROJ_TEX) var t_proj: texture_2d<f32>;
 @group(0) @binding(B_PROJ_SAMPLER) var s_proj: sampler;
 @group(0) @binding(B_HEAD_TEX) var t_head: texture_2d<f32>;
+//@if QUEST
+@group(0) @binding(B_HEAD_MASK) var t_head_mask: texture_2d<f32>;
+//@endif
 // ENHANCEMENT E8: the six faces of the player's car's environment (+X, -X, +Z, -Z, +Y, -Y)
 @group(0) @binding(B_REFL) var t_refl: texture_2d_array<f32>;
 // ENHANCEMENT E12: the opaque part's raw depth (R32Float, single sample), read per pixel
@@ -339,7 +345,7 @@ fn headlit(world: vec3<f32>, c: vec4<f32>) -> vec4<f32> {
 // `Render/common.fsh`, fetched by that four-character code at 0x452645 into `[0x61E1D4]` and
 // handed to the pass at 0x453D4D.
 //
-// The layer refuses to run unless `byte[0x61C16C]` says the vertex-light layer lit something
+// On PC the layer refuses to run unless `byte[0x61C16C]` says the vertex-light layer lit something
 // (0x453CCB), so a piece entirely outside the beam takes no decal at all, and a piece with one lit
 // vertex takes it all over. The gate is worked out per item on the CPU from the piece's own vertices
 // (`World::gate_decals`) and comes in as a negative `shadow_on.y`; an item without kept vertices falls back
@@ -403,6 +409,17 @@ fn uvlight_vertex(world: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(uv * w, w);
 }
 
+//@if QUEST
+// Sample the same nght map as the vertex light, continuously across triangle
+// and piece boundaries. Fade the first 32 levels (one metre of height in
+// projector space). The interior keeps the original HEAD texture and gain.
+fn head_coverage(p: vec3<f32>) -> f32 {
+    let texel = vec2<f32>(p.x * HEAD_COL_SCALE + f32(NIGHT_COL_ORIGIN), p.z * HEAD_ROW_SCALE);
+    let beam = textureSampleLevel(t_head_mask, s_proj, (texel + 0.5) / f32(NIGHT_ROW_LEN), 0.0).r;
+    return smoothstep(0.0, 32.0, beam * BYTE - abs(p.y * HEAD_Y_SCALE));
+}
+//@endif
+
 fn uvlight(uvw: vec3<f32>) -> vec3<f32> {
     let c = textureSampleLevel(t_head, s_proj, uvw.xy / uvw.z, 0.0).rgb;
     // textures are bytes (no sRGB decode), so the sample is the stored value the original
@@ -417,6 +434,22 @@ fn uvlight(uvw: vec3<f32>) -> vec3<f32> {
 // the maths below reads the same values as it did from the per-draw dynamic-offset uniform.
 @group(1) @binding(0) var<storage, read> objects: array<Object>;
 var<private> object: Object;
+
+//@if MULTIVIEW
+var<private> right_eye: bool;
+//@endif
+fn eye_view() -> mat4x4<f32> {
+    //@if MULTIVIEW
+    if right_eye { return globals.right_view; }
+    //@endif
+    return globals.view;
+}
+fn eye_position() -> vec3<f32> {
+    //@if MULTIVIEW
+    if right_eye { return globals.right_pos.xyz; }
+    //@endif
+    return globals.cam_pos.xyz;
+}
 // The fragment lies on a back face of a material whose specular / sky-map passes cull back faces: the `Rs` block of those passes,
 // `{1, 2, 0, 1, 0, −1}` (keys 0x52730004 / 0x52730006), sets cull 1 (the view's own) whatever the first pass culls, and the
 // projector pass after them keeps it (`RE/notes/lighting.md` §3.1) — so on a two-sided material seen from behind (a windscreen
@@ -436,6 +469,8 @@ fn item_headlit() -> bool {
 // ENHANCEMENT ENH-TEMPORAL: the reprojection matrices (this frame's UN-jittered clip -> the previous frame's clip) of the
 // temporal pass: 0 the static world's, 1 the sky's (the camera's rotation alone), then one per item that moved of its own.
 // Only the `_t` fragment entry points read it; the temporal pipeline layout is the one that has the binding.
+// Multiview and temporal passes are mutually exclusive. In multiview the
+// second buffer holds the right eye's per-instance clip transforms.
 @group(1) @binding(1) var<storage, read> reproj: array<mat4x4<f32>>;
 
 // PERF (CPU-FRAME, picture identical): the material is the last group (3) and the sky map the one before it (2): a change of a
@@ -500,7 +535,7 @@ struct VsOut {
     @location(4) head_w: f32,
     /// `R3DSkyMapTextureLayer`'s coordinates, made per vertex as the layer makes them
     @location(5) sky_uv: vec2<f32>,
-    /// `Headlights::LayerUVLight`'s `(u·w, v·w, w)`, divided per fragment (0x453EE1)
+    /// Projective (u·w, v·w, w) on PC, unprojected lamp-space position on Quest.
     @location(6) head_uvw: vec3<f32>,
     /// the draw's object, `instance_index` (index into `objects`)
     @location(7) @interpolate(flat) obj: u32,
@@ -526,12 +561,37 @@ fn layer_light(n: vec3<f32>) -> vec3<f32> {
 }
 
 @vertex
-fn vs_main(in: VsIn, @builtin(instance_index) inst: u32) -> VsOut {
+fn vs_main(in: VsIn, @builtin(instance_index) inst: u32,
+    //@if MULTIVIEW
+    @builtin(view_index) eye: u32,
+    //@endif
+) -> VsOut {
+    return mesh_vertex(in, inst,
+        //@if MULTIVIEW
+        eye,
+        //@endif
+    );
+}
+
+fn mesh_vertex(in: VsIn, inst: u32,
+    //@if MULTIVIEW
+    eye: u32,
+    //@endif
+) -> VsOut {
     object = objects[inst];
     var out: VsOut;
     out.obj = inst;
     let world = object.model * vec4<f32>(in.position, 1.0);
+    //@if MULTIVIEW
+    right_eye = eye == 1u;
+    if right_eye {
+        out.clip = reproj[inst] * vec4<f32>(in.position, 1.0);
+    } else {
+    //@endif
     out.clip = object.mvp * vec4<f32>(in.position, 1.0);
+    //@if MULTIVIEW
+    }
+    //@endif
     // Thrash state 0x18, the depth bias (`lit_dir.w`, an offset of the screen z): with the DX7
     // driver the game keeps it itself (0x540500 / 0x5404A0 store `b · 2^-15` at `ctx+0x1180C` once
     // 0x5492DC has seen "DX7" in `THRASH_about`) and adds it to the screen z of its own
@@ -584,16 +644,24 @@ fn vs_main(in: VsIn, @builtin(instance_index) inst: u32) -> VsOut {
     if object.lit_a.w > 0.5 {
         out.vlight = layer_light(out.normal);
     }
-    let vne = (globals.view * vec4<f32>(out.normal, 0.0)).xyz;
+    // Legacy sphere map. On Quest both eyes use the untracked seat axes.
+    let vne = (globals.specular_view * vec4<f32>(out.normal, 0.0)).xyz;
     let vr = inverseSqrt(abs(vne.z) + 1.0) * 0.5;
     out.env_uv = vec2<f32>(vne.x * vr + 0.5, vne.y * vr + 0.5);
     out.head_w = 0.0;
     out.head_uvw = vec3<f32>(0.0, 0.0, 1.0);
     if object.shadow_on.y != 0.0 && globals.headlight_on.x > 0.5 {
+        //@if QUEST
+        // Let the beam cross a large polygon even if all its corners are dark.
+        out.head_w = 1.0;
+        out.head_uvw = (globals.headlight * vec4<f32>(world.xyz, 1.0)).xyz;
+        //@endif
+        //@if !QUEST
         // the gate `[0x61C16C]` (0x453CCB): a piece with one lit vertex takes the decal all over
         // (`shadow_on.y` < 0: such a piece)
         out.head_w = select(headlight_w(world.xyz), 1.0, object.shadow_on.y < 0.0);
         out.head_uvw = uvlight_vertex(world.xyz);
+        //@endif
     }
     return out;
 }
@@ -620,17 +688,21 @@ const FOGSUN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.86, 0.62);
 // and the pixel `f · c + (1 − f) · fog`, ahead of the blend. The sky pass's items take its own fog
 // (the eye it moves to the origin keeps the view depth). A density of 0 is the fog off.
 fn fogged(in: VsOut, c: vec4<f32>) -> vec4<f32> {
+    return scene_fog(in.world, object.sky_on.yz, c);
+}
+
+fn scene_fog(world: vec3<f32>, sky: vec2<f32>, c: vec4<f32>) -> vec4<f32> {
     var fog = globals.fog;
-    if object.sky_on.y > 0.5 {
+    if sky.x > 0.5 {
         fog = globals.sky_fog;
     }
     if fog.w <= 0.0 {
         return c;
     }
-    var d = max(-(globals.view * vec4<f32>(in.world, 1.0)).z, 0.0);
+    var d = max(-(eye_view() * vec4<f32>(world, 1.0)).z, 0.0);
     // .z of `sky_on`: an item whose W is its own (the sun's screen quad, `DrawItem::fog_w`)
-    if object.sky_on.z > 0.0 {
-        d = object.sky_on.z;
+    if sky.y > 0.0 {
+        d = sky.y;
     }
     let f = exp(-fog.w * d);
     // ENHANCEMENT E19: the sun's glow in the fog — the fog colour (the original's, the base) is pulled toward
@@ -639,8 +711,8 @@ fn fogged(in: VsOut, c: vec4<f32>) -> vec4<f32> {
     // result is exactly the original's fog. Only where there is fog (this function returned already when
     // there is none) and not for the sun's own quad (`sky_on.z`).
     //@if FOGSUN
-    if globals.fogsun.w > 0.0 && object.sky_on.z <= 0.0 {
-        let v = normalize(in.world - globals.cam_pos.xyz);
+    if globals.fogsun.w > 0.0 && sky.y <= 0.0 {
+        let v = normalize(world - eye_position());
         let cs = dot(v, globals.fogsun.xyz);
         let g = FOGSUN_G;
         let hg = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cs, HG_POW);
@@ -805,7 +877,7 @@ fn csm_coord(c: i32, world: vec3<f32>, n: vec3<f32>, ndl: f32) -> vec4<f32> {
 // ENHANCEMENT E9: the view depth of a world point, the cascade it picks (the last one whose end it has not passed) and how far the
 // last cascade has faded out there (0 .. 1 at its end)
 fn csm_view_depth(world: vec3<f32>) -> f32 {
-    return -(globals.view * vec4<f32>(world, 1.0)).z;
+    return -(eye_view() * vec4<f32>(world, 1.0)).z;
 }
 
 fn csm_cascade(vd: f32) -> i32 {
@@ -1075,6 +1147,16 @@ fn lamp_light(world: vec3<f32>, n: vec3<f32>, floor_: f32) -> vec4<f32> {
     var sum = vec3<f32>(0.0);
     // MONACO-TUNNEL: the share of the baked colour the baked lamps' shadows take here (`.w` of the result)
     var loss = 0.0;
+    //@if PRELIT
+    // Complete per-item masks, iterated in the original summation order.
+    var remaining = track_lights.x;
+    let active_count = i32(countOneBits(remaining));
+    for (var j = 0; j < active_count; j = j + 1) {
+        let i = i32(countTrailingZeros(remaining));
+        remaining &= remaining - 1u;
+        if i >= i32(lamps.params.x) { break; }
+    //@endif
+    //@if !PRELIT
     let count = i32(lamps.params.x);
     for (var i = 0; i < count; i = i + 1) {
         // PERF (TUNNEL-LIGHTS): only the lamps that can reach the item (its masks, packed in `refl.y`: `gpu/light_mask.rs`; the others
@@ -1084,6 +1166,7 @@ fn lamp_light(world: vec3<f32>, n: vec3<f32>, floor_: f32) -> vec4<f32> {
             continue;
         }
         //@endif
+    //@endif
         // (a negative radius: a baked lamp, MONACO-TUNNEL)
         let radius = abs(lamps.pos[i].w);
         let lv = lamps.pos[i].xyz - world;
@@ -1277,6 +1360,16 @@ fn spot_light(world: vec3<f32>, n: vec3<f32>, floor_: f32) -> vec3<f32> {
     // PERF: the shadow lookup happens once, and only for a fragment one of the shadowed lamps reaches (below)
     var vis = -1.0;
     var e = vec3<f32>(0.0);
+    //@if PRELIT
+    // Complete per-item masks, iterated in the original summation order.
+    var remaining = track_lights.y;
+    let active_count = i32(countOneBits(remaining));
+    for (var j = 0; j < active_count; j = j + 1) {
+        let i = i32(countTrailingZeros(remaining));
+        remaining &= remaining - 1u;
+        if i >= i32(spots.params.x) { break; }
+    //@endif
+    //@if !PRELIT
     let count = i32(spots.params.x);
     for (var i = 0; i < count; i++) {
         // PERF (TUNNEL-LIGHTS): only the spots that can reach the item (the masks' high bits, `gpu/light_mask.rs`)
@@ -1285,6 +1378,7 @@ fn spot_light(world: vec3<f32>, n: vec3<f32>, floor_: f32) -> vec3<f32> {
             continue;
         }
         //@endif
+    //@endif
         let lv = spots.pos[i].xyz - world;
         let cone = spot_shape(i, -lv);
         if cone <= 0.0 {
@@ -1382,13 +1476,39 @@ fn shade_tested(in: VsOut) -> vec4<f32> {
     return c;
 }
 
+// E13 on Quest. The additional target clears to zero (sky). The same
+// fragments that write depth mark the track or the cockpit. Fragment
+// position.w is reciprocal view depth, independent of reversed Z.
+struct ScenePixel {
+    @location(0) colour: vec4<f32>,
+    //@if SHAFT_MASK
+    @location(1) coverage: f32,
+    //@endif
+}
+
+fn scene_pixel(colour: vec4<f32>, inv_z: f32) -> ScenePixel {
+    var pixel: ScenePixel;
+    pixel.colour = colour;
+    //@if SHAFT_MASK
+    pixel.coverage = select(0.5, 1.0, inv_z > 1.0 / 1.5);
+    //@endif
+    return pixel;
+}
+
 @fragment
-fn fs_opaque(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_opaque(in: VsOut, @builtin(front_facing) front: bool,
+    //@if MULTIVIEW
+    @builtin(view_index) eye: u32,
+    //@endif
+) -> ScenePixel {
+    //@if MULTIVIEW
+    right_eye = eye == 1u;
+    //@endif
     object = objects[in.obj];
     face(front);
     e9r_opaque();
     let c = shade_tested(in);
-    return held(vec4<f32>(fogged(in, c).rgb, 1.0));
+    return scene_pixel(held(vec4<f32>(fogged(in, c).rgb, 1.0)), in.clip.w);
 }
 
 // ENHANCEMENT E1: the opaque pipeline for an alpha-TESTED draw (foliage, fences) on a multisampled
@@ -1396,7 +1516,14 @@ fn fs_opaque(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4
 // where the original has it, but the edge is a sharpened coverage ramp (one pixel wide, by the
 // alpha's screen-space slope) instead of a discard, so the cut-out edge is antialiased.
 @fragment
-fn fs_opaque_a2c(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_opaque_a2c(in: VsOut, @builtin(front_facing) front: bool,
+    //@if MULTIVIEW
+    @builtin(view_index) eye: u32,
+    //@endif
+) -> ScenePixel {
+    //@if MULTIVIEW
+    right_eye = eye == 1u;
+    //@endif
     object = objects[in.obj];
     face(front);
     e9r_cutout();
@@ -1409,7 +1536,7 @@ fn fs_opaque_a2c(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) 
     if object.shadow_on.w > 0.0 {
         cov = clamp((a255 - object.shadow_on.w) / w + 0.5, 0.0, 1.0);
     }
-    return held(vec4<f32>(fogged(in, c).rgb, cov));
+    return scene_pixel(held(vec4<f32>(fogged(in, c).rgb, cov)), in.clip.w);
 }
 
 // ENHANCEMENT E1 (FOLIAGE-OVERDRAW): an alpha-tested opaque draw whose test can never fail (every texel of its texture alpha 255, every
@@ -1417,21 +1544,35 @@ fn fs_opaque_a2c(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) 
 // full coverage everywhere, `fs_opaque` would never discard: the same colour without either, so the GPU keeps its hidden-surface
 // removal (a coverage output or a `discard` turns it off for the draw, and every covered layer of the scene was shaded).
 @fragment
-fn fs_opaque_solid(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_opaque_solid(in: VsOut, @builtin(front_facing) front: bool,
+    //@if MULTIVIEW
+    @builtin(view_index) eye: u32,
+    //@endif
+) -> ScenePixel {
+    //@if MULTIVIEW
+    right_eye = eye == 1u;
+    //@endif
     object = objects[in.obj];
     face(front);
     e9r_opaque();
     let c = shade(in, false);
-    return held(vec4<f32>(fogged(in, c).rgb, 1.0));
+    return scene_pixel(held(vec4<f32>(fogged(in, c).rgb, 1.0)), in.clip.w);
 }
 
 @fragment
-fn fs_main(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_main(in: VsOut, @builtin(front_facing) front: bool,
+    //@if MULTIVIEW
+    @builtin(view_index) eye: u32,
+    //@endif
+) -> ScenePixel {
+    //@if MULTIVIEW
+    right_eye = eye == 1u;
+    //@endif
     object = objects[in.obj];
     face(front);
     e9r_cutout();
     let c = shade_tested(in);
-    return held(soften(in, particle_fx(in, fogged(in, c))));
+    return scene_pixel(held(soften(in, particle_fx(in, fogged(in, c)))), in.clip.w);
 }
 
 // ENHANCEMENT ENH-TEMPORAL: the main view's fragment entry points of the temporal pipeline set. Next to the colour they
@@ -1548,7 +1689,7 @@ fn particle_fx(in: VsOut, c: vec4<f32>) -> vec4<f32> {
         o = vec4<f32>(c.rgb * object.hdr.y, c.a);
     } else if object.hdr.z > PART_LIT - 0.5 && globals.fx_sun.w > 0.5 {
         let to_sun = globals.fx_sun.xyz;
-        let v = normalize(in.world - globals.cam_pos.xyz);
+        let v = normalize(in.world - eye_position());
         let lobe = pow(max(dot(v, to_sun), 0.0), PART_LOBE_POWER);
         var vis = 1.0;
         //@if CSM
@@ -2048,7 +2189,7 @@ fn layers_color(in: VsOut) -> vec4<f32> {
     if fog.w <= 0.0 {
         return c;
     }
-    var d = max(-(globals.view * vec4<f32>(in.world, 1.0)).z, 0.0);
+    var d = max(-(eye_view() * vec4<f32>(in.world, 1.0)).z, 0.0);
     if object.sky_on.z > 0.0 {
         d = object.sky_on.z;
     }
@@ -2059,11 +2200,18 @@ fn layers_color(in: VsOut) -> vec4<f32> {
 }
 
 @fragment
-fn fs_layers(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn fs_layers(in: VsOut, @builtin(front_facing) front: bool,
+    //@if MULTIVIEW
+    @builtin(view_index) eye: u32,
+    //@endif
+) -> ScenePixel {
+    //@if MULTIVIEW
+    right_eye = eye == 1u;
+    //@endif
     object = objects[in.obj];
     face(front);
     e9r_cutout();
-    return held(layers_color(in));
+    return scene_pixel(held(layers_color(in)), in.clip.w);
 }
 
 // `shade`'s sections of the enhancements that work on its colour `lit0` and coverage `alpha0` (the premultiplied sum of the
@@ -2074,7 +2222,7 @@ fn shade_coat(in: VsOut, layered: bool, n: vec3<f32>, tex: vec4<f32>, dwx: vec3<
     var alpha = alpha0;
     // (not where the original's reflection passes are culled, `layer_back`)
     if object.refl.x > REFL_PAINT - 0.5 && object.refl.x < REFL_GLASS + 0.5 && globals.refl.x > 0.0 && globals.ambient.z < 0.5 && (object.shadow_on.w <= 0.0 || alpha * BYTE >= object.shadow_on.w) && !layer_back {
-        var v = normalize(globals.cam_pos.xyz - in.world);
+        var v = normalize(eye_position() - in.world);
         let nv = clamp(dot(n, v), COAT_MIN_NV, 1.0);
         let r = reflect(-v, n);
         var ng = normalize(cross(dwx, dwy));
@@ -2149,7 +2297,7 @@ fn shade_water(in: VsOut, dwx: vec3<f32>, dwy: vec3<f32>, lit0: vec3<f32>, alpha
     var lit = lit0;
     var alpha = alpha0;
     if object.refl.x > REFL_WATER - 0.5 && globals.water.x > 0.5 && abs(cross(dwx, dwy).y) > WATER_LEVEL * length(cross(dwx, dwy)) {
-        let vv = globals.cam_pos.xyz - in.world;
+        let vv = eye_position() - in.world;
         let dist = length(vv);
         let v = vv / max(dist, MIN_DIST);
         // the ripple fades out with distance (it would alias to noise) and is the original's still sea up close
@@ -2204,7 +2352,7 @@ fn shade_wet_road(in: VsOut, base_rgb: vec3<f32>, lit0: vec3<f32>, alpha0: f32) 
         }
         if wet > RAIN_MIN_WET {
         let g = globals.rain.x;
-        let vv = globals.cam_pos.xyz - in.world;
+        let vv = eye_position() - in.world;
         let dist = length(vv);
         let v = vv / max(dist, MIN_DIST);
         let pn = rain_noise(in.world.xz * RAIN_PUDDLE_FREQ.x) * RAIN_PUDDLE_MIX.x + rain_noise(in.world.xz * RAIN_PUDDLE_FREQ.y + RAIN_PUDDLE_SHIFT) * RAIN_PUDDLE_MIX.y;
@@ -2489,7 +2637,7 @@ fn shade(in: VsOut, layered: bool) -> vec4<f32> {
         // reflectance, `cover x near_geo_k(n.v)` (weak facing the eye, strong on grazing slopes), the same with either file and also
         // where the texel fails its alpha test.
         if globals.near.x > 0.0 && object.refl.w > 0.5 {
-            let vd = normalize(in.world - globals.cam_pos.xyz);
+            let vd = normalize(in.world - eye_position());
             let rv = reflect(vd, n);
             let seen = near_env4(in.world, rv, NEAR_OVER_LOD, true);
             let up = textureSampleLevel(t_refl, s_proj, vec2<f32>(0.5, 0.5), select(NEAR_UP_FACE, NEAR_UP_FACE + i32(NEAR_OWN_LAYER), globals.near.y > 0.5), f32(NEAR_OVER_UP_MIP)).a;
@@ -2586,10 +2734,20 @@ fn shade(in: VsOut, layered: bool) -> vec4<f32> {
     // by its alpha under the same `GREATER 10` test
     // the headlight decal, `Opaque`'s second pass: the first pass's pixel × 2 · `HEAD`
     // (0x453CA3: only while lamp 0 of the camera's car is lit, `headlight_on.y`)
-    // the gate `[0x61C16C]` (0x453CCB), from the vertex stage: `head_w` is 1 on a piece with a lit vertex this frame (worked out per
-    // item on the CPU, `World::gate_decals`), the whole piece takes the decal; with no gate known for the item it is the per-vertex
-    // weight (APPROXIMATION, `lighting.md` §5.2)
+    // On PC head_w carries the piece gate or its vertex fallback (lighting.md §5.2).
+    // On Quest it only indicates that head_uvw holds a valid lamp-space position.
     if object.shadow_on.y != 0.0 && in.head_w > 0.0 && globals.headlight_on.y > 0.5 {
+        //@if QUEST
+        let p = in.head_uvw;
+        let coverage = head_coverage(p);
+        if coverage > 0.0 {
+            // The mask is zero behind the lamp, so z + 16 is always positive here.
+            let w = p.z + UVLIGHT_Z_SHIFT;
+            let head = uvlight(vec3<f32>(p.xy + 0.5 * w, w));
+            lit *= mix(vec3<f32>(1.0), head, coverage * abs(object.shadow_on.y));
+        }
+        //@endif
+        //@if !QUEST
         var head = uvlight(in.head_uvw);
         // (`|shadow_on.y|`: `head_gain` worked out per item, `gpu/fill.rs`)
         let hg = abs(object.shadow_on.y);
@@ -2598,6 +2756,7 @@ fn shade(in: VsOut, layered: bool) -> vec4<f32> {
             head = mix(vec3<f32>(1.0), head, hg);
         }
         lit = lit * head;
+        //@endif
     }
     // ENHANCEMENT E15: the headlight spots on top of what the original made (its beam, the `HEAD` decal),
     // under the car's blob shadow; `soft.z` 1 a car (a small floor), 2 a track item (a larger one)

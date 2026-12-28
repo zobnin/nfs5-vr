@@ -4,8 +4,8 @@
 //!
 //! The art is drawn here, procedurally, from signed distance shapes (discs, rounded boxes, round-capped
 //! strokes) into one RGBA atlas, so nothing is vendored and no licence is involved: a dark disc with a
-//! light rim and a coloured letter or symbol, three sets by [`PadKind`] — Xbox letters, PlayStation
-//! shapes, Nintendo letters. 128 px tiles keep them sharp at 4K (the icons are 16–24 px of the 480-row
+//! light rim and a coloured letter or symbol, four sets by [`PadKind`] — Xbox letters, PlayStation
+//! shapes, Nintendo letters and Quest Touch. 128 px tiles keep them sharp at 4K (the icons are 16–24 px of the 480-row
 //! design) and the rim keeps them readable on the dark HUD boxes and on the front end's light art alike.
 
 use nfs_input::gamepad::PadKind;
@@ -49,13 +49,14 @@ pub(crate) struct PadIcons {
 
 const TILE: usize = 128;
 const COLS: usize = 8;
-const ROWS: usize = 3;
+const ROWS: usize = 4;
 
 fn row(kind: PadKind) -> usize {
     match kind {
         PadKind::Xbox => 0,
         PadKind::PlayStation => 1,
         PadKind::Nintendo => 2,
+        PadKind::Quest => 3,
     }
 }
 
@@ -174,6 +175,7 @@ fn letter(c: char) -> Vec<Stroke> {
         ],
         'X' => vec![Line((0.0, 0.0), (1.0, 1.0)), Line((1.0, 0.0), (0.0, 1.0))],
         'Y' => vec![Line((0.0, 0.0), (0.5, 0.5)), Line((1.0, 0.0), (0.5, 0.5)), Line((0.5, 0.5), (0.5, 1.0))],
+        'T' => vec![Line((0.0, 0.0), (1.0, 0.0)), Line((0.5, 0.0), (0.5, 1.0))],
         'L' => vec![Line((0.15, 0.0), (0.15, 1.0)), Line((0.15, 1.0), (0.9, 1.0))],
         'R' => vec![
             Line((0.1, 0.0), (0.1, 1.0)),
@@ -278,7 +280,7 @@ fn draw_tile(kind: PadKind, g: Glyph) -> Vec<u8> {
             }
         }
         Glyph::Start => match kind {
-            PadKind::Xbox => {
+            PadKind::Quest | PadKind::Xbox => {
                 plate(&mut cv, None);
                 bars(&mut cv, WHITE);
             }
@@ -293,6 +295,11 @@ fn draw_tile(kind: PadKind, g: Glyph) -> Vec<u8> {
             }
         },
         Glyph::View => match kind {
+            PadKind::Quest => {
+                // Left trigger, the options shortcut in the Touch binding.
+                plate(&mut cv, Some((49.0, 36.0)));
+                text(&mut cv, "LT", c, c, 31.0, 43.0, 8.0, 9.0, WHITE);
+            }
             PadKind::Xbox => {
                 plate(&mut cv, None);
                 // two overlapping boxes, the "view" mark
@@ -316,7 +323,7 @@ fn draw_tile(kind: PadKind, g: Glyph) -> Vec<u8> {
             let (s, lw) = match kind {
                 PadKind::Xbox => (if left { "LB" } else { "RB" }, 28.0),
                 PadKind::PlayStation => (if left { "L1" } else { "R1" }, 28.0),
-                PadKind::Nintendo => (if left { "L" } else { "R" }, 34.0),
+                PadKind::Quest | PadKind::Nintendo => (if left { "L" } else { "R" }, 34.0),
             };
             text(&mut cv, s, c, c, lw, 38.0, 8.0, 8.0, WHITE);
         }
@@ -329,7 +336,7 @@ fn draw_tile(kind: PadKind, g: Glyph) -> Vec<u8> {
 pub(crate) fn atlas() -> (u32, u32, Vec<Vec<u8>>) {
     let (w, h) = (COLS * TILE, ROWS * TILE);
     let mut base = vec![0u8; w * h * 4];
-    for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Nintendo] {
+    for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Nintendo, PadKind::Quest] {
         for col in 0..COLS {
             let g = match col {
                 0..=3 => Glyph::Face(col),
@@ -387,7 +394,7 @@ mod tests {
         let (w, h, levels) = atlas();
         assert_eq!((w as usize, h as usize), (COLS * TILE, ROWS * TILE));
         assert_eq!(levels[0].len(), w as usize * h as usize * 4);
-        for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Nintendo] {
+        for kind in [PadKind::Xbox, PadKind::PlayStation, PadKind::Nintendo, PadKind::Quest] {
             for col in 0..COLS {
                 let (x0, y0) = (col * TILE, row(kind) * TILE);
                 let alpha = |x: usize, y: usize| levels[0][((y0 + y) * w as usize + x0 + x) * 4 + 3];
@@ -410,7 +417,7 @@ mod tests {
         let (a0, _) = tile_uv(PadKind::Xbox, Glyph::Face(0));
         let (b0, b1) = tile_uv(PadKind::PlayStation, Glyph::Face(1));
         assert_eq!(a0, [0.0, 0.0]);
-        assert!(b0[1] > 0.3 && b0[1] < 0.34 && b0[0] == 1.0 / COLS as f32);
+        assert!(b0[1] == 1.0 / ROWS as f32 && b0[0] == 1.0 / COLS as f32);
         assert!((b1[0] - 2.0 / COLS as f32).abs() < 1e-6);
         assert_ne!(tile_uv(PadKind::Nintendo, Glyph::Start), tile_uv(PadKind::Xbox, Glyph::Start));
         assert_eq!(tile_uv(PadKind::Xbox, Glyph::Face(9)), tile_uv(PadKind::Xbox, Glyph::Face(3)));

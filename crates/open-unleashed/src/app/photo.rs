@@ -212,6 +212,8 @@ pub(crate) struct PhotoState {
     keys: HashSet<KeyCode>,
     look_drag: bool,
     pad: nfs_input::gamepad::PhotoPad,
+    #[cfg(all(feature = "quest", target_os = "android"))]
+    pub(super) quest_pad: Option<nfs_input::gamepad::PhotoPad>,
     /// a still to take after this frame is drawn
     pending_still: bool,
     /// where the hint's sprites start in `scene.sprites` (a still has none of them)
@@ -647,7 +649,10 @@ impl App {
         if self.photo.look_drag {
             i.mouse = (dx, dy);
         }
-        if let Some(p) = self.gamepads.photo_pad() {
+        let pad = self.gamepads.photo_pad();
+        #[cfg(all(feature = "quest", target_os = "android"))]
+        let pad = self.photo.quest_pad.take().or(pad);
+        if let Some(p) = pad {
             i.right += p.left.0;
             i.forward += p.left.1;
             i.yaw += p.right.0;
@@ -796,17 +801,23 @@ impl App {
             }
             if self.photo.hint {
                 v.push(self.photo_status_line());
-                for k in [S_KEYS_MOVE, S_KEYS_ZOOM, S_KEYS_SHOT, S_KEYS_PAD] {
-                    v.push(self.photo_text(k));
-                }
-                // ENHANCEMENT E7: the depth of field's keys
-                if self.dof_available() {
-                    v.push(self.photo_dof_text(S_DOF_KEYS));
-                    v.push(self.photo_dof_text(S_DOF_PAD));
+                if nfs_renderer::quest_active() {
+                    v.push("Left stick: Move   Right stick: Look".into());
+                    v.push("Triggers: Height   Grips: Zoom   Y: HUD".into());
+                    v.push("A: Save   B / Menu: Back   Right stick click: Help".into());
+                } else {
+                    for k in [S_KEYS_MOVE, S_KEYS_ZOOM, S_KEYS_SHOT, S_KEYS_PAD] {
+                        v.push(self.photo_text(k));
+                    }
+                    // ENHANCEMENT E7: the depth of field's keys
+                    if self.dof_available() {
+                        v.push(self.photo_dof_text(S_DOF_KEYS));
+                        v.push(self.photo_dof_text(S_DOF_PAD));
+                    }
                 }
             }
             v
-        } else if self.photo_entry().is_some() && !self.hud_hidden {
+        } else if !nfs_renderer::quest_active() && self.photo_entry().is_some() && !self.hud_hidden {
             vec![self.photo_text(S_ENTER)]
         } else {
             return;

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/launcher_background" />
+    <foreground>
+        <!-- Keep the headlights inside the mask on a 108 dp adaptive icon. -->
+        <inset android:drawable="@drawable/launcher_car" android:inset="16%" />
+    </foreground>
+</adaptive-icon>

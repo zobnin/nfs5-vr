@@ -1465,11 +1465,70 @@ impl LayoutScreen {
         Layout::parse(&text).screen().cloned()
     }
 
+    // Keep the normal combo widgets and their pointer, pad and tooltip paths.
+    // A headset has a fixed field of view, so the desktop widescreen row is free.
+    fn quest_graphics_rows(name: &str, layout: &mut Layout) {
+        use crate::enhanced::{STR_QUEST_FPS, STR_QUEST_FPS_HELP, STR_QUEST_RATE, STR_QUEST_RATE_HELP, STR_QUEST_SIZE_HELP};
+        let name = name.split('.').next().unwrap_or(name);
+        if name.eq_ignore_ascii_case("graphicsettings") {
+            for e in &mut layout.elements {
+                match e.get("accessor") {
+                    Some("Graphics.WideScreen") => {
+                        e.fields.insert("accessor".into(), "Quest.Refresh".into());
+                        e.fields.insert("helptext".into(), STR_QUEST_RATE_HELP.to_string());
+                    }
+                    Some("Graphics.Resolutions") => {
+                        e.fields.insert("helptext".into(), STR_QUEST_SIZE_HELP.to_string());
+                    }
+                    _ if e.string_id() == Some(12909) => {
+                        e.fields.insert("stringid".into(), STR_QUEST_RATE.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        } else if name.eq_ignore_ascii_case("advgraphics") {
+            // Add the counter above the existing four rows. Reuse the active
+            // layout's own styles, including the two halves of the backdrop.
+            let mut row = Vec::new();
+            for e in &mut layout.elements {
+                let mut part = e.clone();
+                match (e.get("accessor"), e.get("pos")) {
+                    (Some("Graphics.LensFlare"), _) => {
+                        part.fields.insert("accessor".into(), "Quest.FPS".into());
+                        part.fields.insert("pos".into(), "281,216".into());
+                        part.fields.insert("helptext".into(), STR_QUEST_FPS_HELP.to_string());
+                    }
+                    (_, Some("275,254")) if e.string_id() == Some(10200) => {
+                        part.fields.insert("stringid".into(), STR_QUEST_FPS.to_string());
+                        part.fields.insert("pos".into(), "275,218".into());
+                    }
+                    (_, Some("151,252")) if e.class.eq_ignore_ascii_case("NFS5.OutlineRectangle") => {
+                        part.fields.insert("pos".into(), "151,216".into());
+                    }
+                    (_, Some("94,228" | "320,228")) if e.get("size") == Some("226,82") => {
+                        let x = e.position().0;
+                        e.fields.insert("pos".into(), format!("{x},210"));
+                        e.fields.insert("size".into(), "226,100".into());
+                        continue;
+                    }
+                    _ => continue,
+                }
+                row.push(part);
+            }
+            if row.len() == 3 {
+                layout.elements.splice(1..1, row);
+            }
+        }
+    }
+
     fn load_one(r: &mut Renderer, paths: &GamePaths, name: &str, controls: Arc<ControlLibrary>, fe_strings: Arc<Strings>) -> anyhow::Result<Self> {
         // ISS36-VRAM-LEAK: every screen (an embedded one, a background) owns what its own load made
         Self::owned_load(r, |r| {
             let text = Self::layout_text(paths, name)?;
-            let layout = Layout::parse(&text);
+            let mut layout = Layout::parse(&text);
+            if nfs_renderer::quest_active() {
+                Self::quest_graphics_rows(name, &mut layout);
+            }
             Self::build_one(r, paths, name, layout, controls, fe_strings)
         })
     }

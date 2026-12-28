@@ -431,7 +431,7 @@ impl Thunder {
 
 impl Ambience {
     pub fn load(sounds_dir: &Path, scenes: &[&Scene], ambient_level: u8) -> anyhow::Result<Self> {
-        let viv = std::fs::read(sounds_dir.join("track.viv"))?;
+        let viv = std::fs::read(nfs_formats::ci_file::resolve_file(sounds_dir, "track.viv"))?;
         let dir = Bigf::parse(&viv)?;
         let mut index = HashMap::new();
         for e in &dir.entries {

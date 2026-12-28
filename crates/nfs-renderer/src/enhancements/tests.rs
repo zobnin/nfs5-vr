@@ -1,5 +1,42 @@
 use super::*;
 
+#[test]
+fn quest_presets_keep_detail_and_use_original_lighting() {
+    let defaults = Enhancements::quest_preset(None);
+    let mut unknown = Vec::new();
+    let expected = Enhancements::parse_override("E2=3,E5=3,E13=2,E41=1,E42=1", &mut unknown).unwrap();
+    assert!(unknown.is_empty());
+    assert_eq!(defaults, expected);
+    assert_eq!(defaults.level(E1), 0);
+    assert_eq!(defaults.level(E42), 1);
+    assert_eq!(Enhancements::parse_override(&defaults.describe(), &mut unknown), Some(defaults));
+    assert!(unknown.is_empty());
+    let mut strong = defaults;
+    strong.set_level(E42, 2);
+    assert_eq!(strong.level(E42), 2);
+    for set in [defaults, strong, Enhancements::all(), Enhancements::lite(), Enhancements::ORIGINAL] {
+        let selected = Enhancements::quest_preset(Some(set));
+        for (token, level) in selected.pairs_in(REGISTRY) {
+            if level > 0 {
+                assert!(matches!(token, "E1" | "E2" | "E5" | "E13" | "E41" | "E42"), "{token}");
+            }
+        }
+        assert_eq!(selected.level(E42), set.level(E42).min(1));
+        for key in [E1, E2, E5, E13, E41] {
+            assert_eq!(selected.level(key), set.level(key));
+        }
+    }
+    assert!(!defaults.is_on(E7));
+    assert_eq!(defaults.resolved().is_on(E13), crate::quest_active());
+    assert_eq!(defaults.blocked(E13).is_none(), crate::quest_active());
+    for d in DEPENDS {
+        assert!(d.applies(false));
+        assert_eq!(d.applies(true), d.entry != E13);
+    }
+    assert!(!defaults.resolved().is_on(E8));
+    assert!(!defaults.resolved().is_on(E23));
+}
+
 const fn e(token: &'static str, levels: &'static [[&'static str; 2]], default_level: u8) -> Entry {
     Entry { token, name: ["n", "н"], help: ["h", "п"], levels, default_level, platforms: Platforms::All }
 }
@@ -475,7 +512,7 @@ fn resolved_zeroes_the_dependents() {
         let r = s.resolved();
         for d in DEPENDS {
             let e = d.entry;
-            if let Cond::Needs(t) = d.cond {
+            if let Cond::Needs(t) = d.cond && d.applies(crate::quest_active()) {
                 // a prerequisite at 0 zeroes the dependent
                 if r.level(t) == 0 {
                     assert_eq!(r.level(e), 0, "{} needs {} in {}", d.entry.token(), t.token(), s.describe());

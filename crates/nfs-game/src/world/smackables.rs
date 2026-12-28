@@ -221,13 +221,13 @@ pub(super) struct PiecePlayer {
 /// 0x10) before about y by `−heading·(1 − (i + frac)/frames)` (0x4710C3…0x47112C, `R·M`); the
 /// translation then gains `drift · ticks · rate` (0x470F17…0x470F51). The answer's flag is
 /// `i + 1 < frames`, the player still running.
-pub(super) fn sample_piece(track: &nfs_formats::crp::AnimTrack, seconds_per_frame: f32, flags: nfs_formats::animdefs::PieceFlags, heading: f32, drift: Vec3, ticks: u32) -> (Mat4, bool) {
+pub(super) fn sample_piece(track: &nfs_formats::crp::AnimTrack, seconds_per_frame: f32, flags: nfs_formats::animdefs::PieceFlags, heading: f32, drift: Vec3, ticks: f32) -> (Mat4, bool) {
     let n = track.frames.len();
     if n == 0 {
         return (Mat4::IDENTITY, false);
     }
     let rate = seconds_per_frame / 0.015625;
-    let f = ticks as f32 / rate;
+    let f = ticks / rate;
     let mut i = f as usize;
     let mut frac = f - i as f32;
     if flags.looping && n > 2 {
@@ -249,7 +249,7 @@ pub(super) fn sample_piece(track: &nfs_formats::crp::AnimTrack, seconds_per_fram
     if flags.landflat {
         m *= nfs_math::portable::mat4_rotation_y(-heading * (1.0 - (i as f32 + frac) / n as f32));
     }
-    let off = drift * ticks as f32 * rate;
+    let off = drift * ticks * rate;
     m.w_axis += off.extend(0.0);
     (m, i + 1 < n)
 }

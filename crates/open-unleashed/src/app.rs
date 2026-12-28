@@ -974,6 +974,8 @@ pub(crate) struct FrontEnd {
     pub(crate) setting_repeat: Option<(String, i32, u32)>,
     /// whether the left button is held, for the scrollbar arrows' pressed frame (§4.101)
     pub(crate) mouse_down: bool,
+    /// Consume the matching release even if another input dismissed the dialog.
+    pub(crate) dialog_press: bool,
     /// which of `repair.lay`'s ten `QUICKFIX.*` boxes are ticked — the ten bool accessors
     /// registered at 0x4F252A…0x4F258B, all of which start **false** (§4.84, §4.95)
     pub(crate) repair_ticks: std::collections::BTreeSet<&'static str>,

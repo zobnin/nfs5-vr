@@ -252,7 +252,13 @@ impl CarPassCtx {
                 Some(nfs_game::world::in_car_passes(state.class, self.detail, self.looking))
             }
             Pick::Lod(kind) => {
-                let class = model.lod_class(self.lod_view.as_ref()?, p, r, half, self.detail, kind)?;
+                // Race, mirror and reflection cameras share this pick. A maximum
+                // detail setting alone still drops wheels, drivers and distant bodies.
+                let class = if nfs_renderer::quest_active() {
+                    0
+                } else {
+                    model.lod_class(self.lod_view.as_ref()?, p, r, half, self.detail, kind)?
+                };
                 state.class = class;
                 model.update_travel(state, compression, self.mirror);
                 Some(nfs_game::world::race_passes(class, self.detail, kind == nfs_game::world::CarKind::Traffic))
@@ -424,6 +430,7 @@ impl App {
             let centre = p + (c.position - c.draw_origin());
             // a kinematic car has no wheel state: the wheels are rolled from the distance driven
             let spin = self.road.traffic_spin.get(i).copied().unwrap_or(0.0);
+            let spin = if nfs_renderer::quest_active() { road_spin(spin, c.speed, ctx.alpha) } else { spin };
             // the brake lamps follow the AI's own counter `car+0xD80` (0x439360, `aidrive::brake_light`);
             // the reverse lamp its gear byte `car+0xD82`, 0 once the race is on while the AI
             // backs up at 2 m/s or more (0x408495…0x4084A1 → 0x408130), refreshed every
@@ -461,7 +468,11 @@ impl App {
             // PORT-DEVIATION D8 (PORT-DEVIATIONS.md) [the original draws the last tick, 0x483590 / 0x470E90]: the draw pose is the previous tick's blended toward this one by `alpha`; the shadow follows it
             let (p, r) = ctx.blend(self.road.police_prev.get(i), c.draw_origin(), &c.orientation);
             let centre = p + (c.position - c.draw_origin());
-            let spin = c.speed.abs() * self.tick as f32 / TICKS_PER_SEC_F32 / POLICE_WHEEL_RADIUS;
+            let spin = if nfs_renderer::quest_active() {
+                road_spin(self.road.police_spin.get(i).copied().unwrap_or(0.0), c.speed, ctx.alpha)
+            } else {
+                c.speed.abs() * self.tick as f32 / TICKS_PER_SEC_F32 / POLICE_WHEEL_RADIUS
+            };
             // the lamps as the traffic's (above): the AI's brake counter and gear byte, the
             // reflection on the body's `car+0x41C`
             let reverse = self.tick >= RACE_START_TICK && c.gear.sense < 0.0 && c.speed_estimate() >= AI_REVERSE_LAMP_SPEED;
@@ -527,7 +538,7 @@ impl App {
                     _ => Pick::Lod(nfs_game::world::CarKind::Opponent),
                 },
                 compression: wheel_compression(v),
-                wheels: (std::array::from_fn(|k| w[k].rotation), st.map(|s| s / STEER_UNITS), wheel_roll(v)),
+                wheels: (racer_spin(v, o.specs.circumference, self.road.opp_spin_prev.get(i), ctx.alpha), st.map(|s| s / STEER_UNITS), wheel_roll(v)),
                 at: p,
                 sky: Some((centre, o.progress.slice)),
                 shared_damage: None,
@@ -598,7 +609,7 @@ impl App {
                     let st = if ctx.replaying { v.steer_smoothed } else { [v.wheels[0].steer, v.wheels[1].steer] };
                     // PORT-DEVIATION D8 (PORT-DEVIATIONS.md) [the original draws the last tick, 0x438478…0x4384B5]: lerped from the previous tick's angles, as the body is
                     let st = Self::blend_steer(self.road.player_steer_prev.as_ref(), st, ctx.replaying, ctx.alpha);
-                    (std::array::from_fn(|k| v.wheels[k].rotation), st.map(|s| s / STEER_UNITS), wheel_roll(v))
+                    (racer_spin(v, self.specs.circumference, self.road.player_spin_prev.as_ref(), ctx.alpha), st.map(|s| s / STEER_UNITS), wheel_roll(v))
                 }
                 None => ([0.0; 4], [0.0; 2], [0.0; 4]),
             },
@@ -687,7 +698,17 @@ impl App {
             let own = car.slot == CarSlot::Player && ctx.main;
             if let Some(model) = slot_model(&self.car_model, &self.road, car.slot, car.model) {
                 let (spin, steer, roll) = car.wheels;
-                acc.car_items.extend(self.car_body_items(model, block.as_ref(), (Mat4::from_rotation_translation(r, p), spin, steer, roll, travel), &passes, car.at, car.sky, own));
+                let mut body = self.car_body_items(model, block.as_ref(), (Mat4::from_rotation_translation(r, p), spin, steer, roll, travel), &passes, car.at, car.sky, own);
+                // The same CRP can be the cockpit and several exterior cars in one frame.
+                if nfs_renderer::quest_active() {
+                    for item in &mut body {
+                        item.vr_exterior_car = matches!(car.pick, Pick::Lod(_));
+                        // The reflected car and reflected projection cancel.
+                        // Otherwise the outside of the windscreen draws from inside.
+                        item.mirrored = model.mirror;
+                    }
+                }
+                acc.car_items.extend(body);
                 self.lamp_draws(model, p, r, car.ground, slots, &mut acc.lamp_draws);
                 if ctx.spots_on && car.slot != CarSlot::Player {
                     Self::spot_lamps(model, p, r, &slots, self.spot_gain(id, p, ctx.lamp_ms), &mut acc.spot_others);
@@ -814,9 +835,43 @@ impl App {
     }
 }
 
+// The kinematic integrator accumulates radians. CarPose consumes turns.
+fn road_spin(angle: f32, speed: f32, alpha: f32) -> f32 {
+    let delta = speed / TICKS_PER_SEC_F32 / POLICE_WHEEL_RADIUS;
+    (angle - delta * (1.0 - alpha)) / std::f32::consts::TAU
+}
+
+// A fast car can cover more than half a turn per tick. Use the signed road speed
+// to choose the wrap, retaining the actual simulated endpoints and wheel slip.
+fn blend_spin(before: f32, now: f32, expected: f32, alpha: f32) -> f32 {
+    let delta = now - before;
+    before + alpha * (delta + (expected - delta).round())
+}
+
+fn racer_spin(v: &nfs_physics::vehicle::Vehicle, circumference: f32, prev: Option<&[f32; 4]>, alpha: f32) -> [f32; 4] {
+    let Some(prev) = prev else { return std::array::from_fn(|k| v.wheels[k].rotation) };
+    let speed = if v.net_car { v.speed_est } else { v.v_local.z };
+    let expected = speed / TICKS_PER_SEC_F32 / circumference.max(0.1);
+    std::array::from_fn(|k| {
+        let wheel = &v.wheels[k];
+        if wheel.locked && !v.net_car { wheel.rotation } else { blend_spin(prev[k], wheel.rotation, expected, alpha) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_interpolation_handles_turns_wrap_and_reverse() {
+        assert!((blend_spin(0.9, 0.1, 0.2, 0.5) - 1.0).abs() < 1e-6);
+        assert!(blend_spin(0.1, 0.9, -0.2, 0.5).abs() < 1e-6);
+        assert!((blend_spin(0.8, 0.5, 0.7, 0.5) - 1.15).abs() < 1e-6);
+        let tau = std::f32::consts::TAU;
+        assert!((road_spin(tau, 0.0, 0.5) - 1.0).abs() < 1e-6);
+        let speed = tau * POLICE_WHEEL_RADIUS * TICKS_PER_SEC_F32 * 0.25;
+        assert!((road_spin(tau, speed, 0.5) - 0.875).abs() < 1e-6);
+    }
 
     /// `blend_pose` / `blend_steer` against the expressions they replaced in `dyn_items` and
     /// `rebuild_scene` (bit for bit: the same calls in the same order).

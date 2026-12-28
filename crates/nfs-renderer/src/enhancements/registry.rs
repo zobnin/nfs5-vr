@@ -147,8 +147,8 @@ pub const REGISTRY: &[Entry] = &[
         token: "E13",
         name: ["light shafts", "лучи солнца"],
         help: [
-            "volumetric sunlight: rays from the sun through the trees, past cliffs and at tunnel exits (a radial blur of the sky toward the sun, added before the tone map); needs HDR and tone mapping",
-            "объёмный свет: лучи солнца сквозь деревья, за скалами и у выхода из тоннеля (радиальное размытие неба к солнцу до тонемапа); нужен HDR и тонемап",
+            "sunlight through the trees, past cliffs and at tunnel exits. Requires HDR outside Quest VR.",
+            "лучи солнца сквозь деревья, за скалами и у выхода из тоннеля. Вне режима Quest VR требуется HDR.",
         ],
         levels: &[["off", "выкл"], ["subtle", "слабо"], ["medium", "средне"]],
         default_level: 1,

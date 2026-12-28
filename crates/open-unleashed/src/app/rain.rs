@@ -96,7 +96,7 @@ pub(crate) fn strip_wet(table: Option<&SliceTable>, bin: Option<&nfs_formats::sk
 impl App {
     /// ENHANCEMENT E26: the main view's rain: the road parts' wetness and `scene.rain`. Called after the scene's
     /// items are built; with the switch off, on a dry track or in the front end it only clears `scene.rain`.
-    pub(crate) fn rain_frame(&mut self) {
+    pub(crate) fn rain_frame(&mut self, effect_tick: f32) {
         self.scene.rain = None;
         let lamps = std::mem::take(&mut *self.ambient.rain.lamps.borrow_mut());
         let cars = std::mem::take(&mut *self.ambient.rain.cars.borrow_mut());
@@ -165,7 +165,7 @@ impl App {
             zenith: [0.0; 3],
             horizon: [0.0; 3],
             camera_wet: bin.sample_track_b(5, self.cam_slice.unwrap_or(0) as i32, lap),
-            time: (self.tick as f32 / 64.0) % 1000.0,
+            time: (effect_tick / TICKS_PER_SEC_F32) % 1000.0,
             lamps: [(Vec3::ZERO, [0.0; 3], 0.0); nfs_renderer::RAIN_LAMPS],
             n_lamps: lamps.len(),
             edges: [nfs_renderer::RainEdge::default(); nfs_renderer::RAIN_EDGES],

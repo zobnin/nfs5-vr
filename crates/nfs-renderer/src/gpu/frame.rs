@@ -71,7 +71,39 @@ fn item_pipelines(mat: &GpuMaterial, item: &crate::DrawItem, mirror: bool, layer
 }
 
 impl Core {
+    // The desktop stereo still and the headset share the same pass, including the HUD.
+    #[cfg(feature = "quest")]
+    pub(super) fn encode_eye(&mut self, scene: &Scene, eye: crate::quest_pose::View,
+        tex: &wgpu::Texture, view: &wgpu::TextureView, depth: &wgpu::TextureView,
+    ) {
+        // Never copy the compositor's images. Only the first eye of a frame
+        // requesting a visibility sample needs a readable intermediate.
+        self.eye = Some(eye);
+        self.encode_with_gamma(scene, &eye.camera, FrameOut {
+            view, tex, depth, can_copy: false, width: tex.width(), height: tex.height(), aspect: self.aspect(),
+        });
+        self.eye = None;
+    }
+
     pub fn render(&mut self, scene: &Scene, camera: &Camera) -> Result<()> {
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        if let Some(mut xr) = self.quest.take() {
+            if !xr.has_frame() { self.flush_writes(); }
+            let result = xr.present(|tex, layers, depth, eyes| {
+                if let Some(eyes) = eyes {
+                    self.encode_pair(scene, eyes, tex, layers, depth);
+                } else {
+                    let view = &layers[0];
+                    self.encode_with_gamma(scene, camera, FrameOut {
+                        view, tex, depth, can_copy: false, width: tex.width(), height: tex.height(), aspect: self.aspect(),
+                    });
+                }
+            });
+            self.quest = Some(xr);
+            // A probe may finish on a later flat or multiview frame.
+            self.collect_lens();
+            return result;
+        }
         // PLATFORM GLUE (Android): no surface until the resume makes a new one (`android_surface_gone`)
         #[cfg(target_os = "android")]
         if self.android_lost {
@@ -181,11 +213,26 @@ impl Core {
         let ms = self.pipes.multisampled;
         // consecutive items of one mesh under one state are one instanced draw
         let mut run: Option<Run> = None;
-        for &idx in bucket {
+        let mut remaining = bucket;
+        while let Some((&idx, tail)) = remaining.split_first() {
+            remaining = tail;
             let d = &draws[idx as usize];
             // PERF (PERF-B): an item that can take a per-item part draws with a set that has it (`ensure_pipelines`)
             let var = (self.pipes.var_set[self.cache.item_var.get(idx as usize).copied().unwrap_or(fill::ItemVariant::ALL).0 as usize] as usize) << SET_SHIFT;
-            let next = Run { first: idx, count: 1, pipeline: d.group.index(ms) | var, material: d.material, sky: d.sky, mesh: d.mesh };
+            let next = Run {
+                #[cfg(feature = "quest")]
+                batch: d.batch,
+                first: idx, count: 1, pipeline: d.group.index(ms) | var, material: d.material, sky: d.sky, mesh: d.mesh,
+            };
+            #[cfg(feature = "quest")]
+            if let Some(batch) = d.batch {
+                if let Some(r) = run.take() {
+                    self.draw_run(pass, st, &r);
+                }
+                self.draw_run(pass, st, &next);
+                remaining = &tail[batch.items - 1..];
+                continue;
+            }
             if d.twice {
                 // two pipelines in turn on one item: never merged, and the run before it
                 // is drawn first
@@ -217,7 +264,7 @@ impl Core {
             crate::prof::cpu_count("n set_pipeline (items)", 1);
             let set = match r.pipeline >> SET_SHIFT {
                 0 => &self.pipes.pipelines,
-                k => &self.pipes.vars[k - 1],
+                k => self.pipes.vars[k - 1].as_ref().expect("active pipeline variant"),
             };
             pass.set_pipeline(&set[r.pipeline & ((1 << SET_SHIFT) - 1)]);
             st.pipeline = r.pipeline;
@@ -245,6 +292,12 @@ impl Core {
                 crate::prof::cpu_count("n set_vertex/index_buffer (items)", 1);
                 pass.set_vertex_buffer(0, mesh.vertex_buf.slice(..));
                 st.vb = mesh.vb_serial;
+            }
+            #[cfg(feature = "quest")]
+            if let Some(batch) = r.batch {
+                let stream = &self.stereo.as_ref().expect("stereo batch").batches;
+                stream.draw(pass, st, batch, r.first);
+                return;
             }
             if st.ib != mesh.ib_serial {
                 crate::prof::cpu_count("n set_vertex/index_buffer (items)", 1);
@@ -279,8 +332,22 @@ impl Core {
             let size = wgpu::BufferSize::new((n_sprites * 6 * std::mem::size_of::<SpriteVertex>()) as u64).expect("sprites size");
             verts.clear();
             verts.resize(n_sprites * 6, bytemuck::Zeroable::zeroed());
+            // Sprite dimensions are in units of logical screen height. Match
+            // the game's cockpit layout even when the SDL panel is ultrawide.
+            #[cfg(feature = "quest")]
+            let aspect = if self.eye.is_some() {
+                crate::QUEST_HUD.0 as f32 / crate::QUEST_HUD.1 as f32
+            } else { aspect };
             for (i, sp) in scene.sprites.iter().take(n_sprites).enumerate() {
                 verts[i * 6..i * 6 + 6].copy_from_slice(&sprite_quad(sp, aspect));
+            }
+            #[cfg(feature = "quest")]
+            if let Some(eye) = self.eye {
+                let [sx, sy, ox, oy] = eye.hud;
+                for vertex in verts.iter_mut() {
+                    vertex.pos[0] = vertex.pos[0] * sx + ox;
+                    vertex.pos[1] = vertex.pos[1] * sy + oy;
+                }
             }
             crate::prof::cpu_count("n belt copies", 1);
             self.belt.write_buffer(encoder, &self.sprites.buf, 0, size).copy_from_slice(bytemuck::cast_slice(verts));
@@ -391,7 +458,21 @@ impl Core {
     /// record ([`ItemDraw`]: pipelines, bind groups, mesh) into `scratch.draws`, and the section maps its sky-map pass samples
     /// get their bind groups. For a temporal pass (`temporal`) also each item's sky flag (the camera's rotation moves it) and
     /// its role for the masks (1 a translucent effect), in `scratch.sky_flags` / `scratch.roles`.
-    fn bucket_items(&mut self, scene: &Scene, n: usize, temporal: bool, scratch: &mut FrameScratch) -> Buckets {
+    fn bucket_items(&mut self, frame: &FrameDesc, n: usize, temporal: bool, compact: bool, scratch: &mut FrameScratch) -> Buckets {
+        let scene = frame.scene;
+        #[cfg(feature = "quest")]
+        let clip = self.stereo.as_ref().filter(|s| s.cull).and_then(|s| {
+            Some([self.eye?, s.right?].map(|eye| eye.view_projection(self.reverse_z())))
+        });
+        #[cfg(feature = "quest")]
+        let rear = scene.mesh_scissor.filter(|_| {
+            !temporal && self.eye.is_none() && crate::quest_active() && super::stereo::cull_enabled()
+        }).map(|rect| super::stereo::mirror_clip(
+            frame.camera.view_projection_mirrored(frame.aspect, scene.mirror),
+            [frame.target.width(), frame.target.height()], rect,
+        ));
+        #[cfg(feature = "quest")]
+        let views = clip.as_ref().map_or(rear.as_slice(), |eyes| eyes.as_slice());
         let mut lists = std::mem::take(&mut self.cache.buckets);
         for b in &mut lists {
             b.clear();
@@ -399,6 +480,18 @@ impl Core {
         scratch.draws.clear();
         let (mut soft_blended, mut blended_zwrite) = (false, false);
         for (i, item) in scene.items.iter().take(n).enumerate() {
+            let mesh = self.shown_mesh(item.mesh.0);
+            let skip = (item.main_view_only && self.modes.no_reflections) || item.shadow_only;
+            #[cfg(feature = "quest")]
+            let skip = skip || (!views.is_empty() && {
+                let mesh = &self.res.meshes[mesh as usize];
+                mesh.writes == 0 && mesh.bounds.1 > 0.0 &&
+                    super::stereo::outside_views(views, item.transform, mesh.bounds, mesh.shape.half)
+            });
+            if compact && skip {
+                continue;
+            }
+            let slot = scratch.draws.len() as u32;
             let mat = &self.res.materials[item.material.0 as usize];
             let stage = if item.overlay {
                 DrawStage::Overlay
@@ -409,7 +502,6 @@ impl Core {
             } else {
                 DrawStage::Opaque
             };
-            let skip = (item.main_view_only && self.modes.no_reflections) || item.shadow_only;
             let sky_texture = sky_tex_of(&self.res.materials, self.modes.no_reflections, item);
             // a blended material with the specular, sky-map or projector pass draws them over its
             // own blend, not mixed into its colour (`fs_layers`); the plain alpha pair only
@@ -432,19 +524,22 @@ impl Core {
             let alpha_blend = mat.alpha_blend;
             let device_states = mat.device_states;
             scratch.draws.push(ItemDraw {
+                source: i as u32,
+                #[cfg(feature = "quest")]
+                batch: None,
                 plain,
                 group,
                 twice,
                 material: (item.material.0 * 2) | point as u32,
                 sky: sky_texture.unwrap_or(self.res.white).0,
                 sky_on: sky_texture.is_some(),
-                mesh: self.shown_mesh(item.mesh.0),
+                mesh,
             });
             if let Some(t) = sky_texture {
                 self.sky_bind_group(t);
             }
             if !skip {
-                lists[stage as usize].push(i as u32);
+                lists[stage as usize].push(slot);
                 if stage == DrawStage::Blended {
                     soft_blended |= item.soft > 0.0;
                     // the only blended pipelines that write depth (`pipelines.rs`)
@@ -483,6 +578,16 @@ impl Core {
         });
         // ENHANCEMENT E23 (E23-LOWRES): `soft.w` the reduced-size light's divisor (0 when the pass does not run)
         let mut globals = globals;
+        // Both multiview and the separate-eye fallback use the same mapping.
+        #[cfg(feature = "quest")]
+        if let Some(eye) = self.eye {
+            globals.specular_view = eye.specular_view.to_cols_array_2d();
+        }
+        #[cfg(feature = "quest")]
+        if let Some(view) = self.stereo.as_ref().and_then(|s| s.right) {
+            globals.right_view = view.camera.view().to_cols_array_2d();
+            globals.right_pos = view.camera.position.extend(1.0).to_array();
+        }
         if f.lamp_low > 0 {
             globals.soft[3] = f.lamp_low as f32;
         }
@@ -491,18 +596,19 @@ impl Core {
         self.belt.write_buffer(encoder, &self.globals_buf, 0, size).copy_from_slice(bytemuck::bytes_of(&globals));
     }
 
-    /// The first `f.n` items' object uniforms into their buffer (nothing for none), built in `scratch.objects` (refilled) from
+    /// Object uniforms for the recorded draws into their buffer (nothing for none), built in `scratch.objects` (refilled) from
     /// the walk's records (`scratch.draws`) and, for a temporal pass, the items' roles (`scratch.roles`, empty otherwise). The same
     /// walk gives each item's per-item parts ([`fill::ItemVariant`], `self.cache.item_var`) and whether its alpha test can never fail
     /// (`self.cache.solid`).
     fn write_objects(&mut self, encoder: &mut wgpu::CommandEncoder, f: &FrameIn, camera: &Camera, lights: &Lights, scratch: &mut FrameScratch) {
         let FrameScratch { objects, roles, draws, .. } = scratch;
-        let n = f.n;
+        let n = draws.len();
         let (mut item_var, mut solid) = (std::mem::take(&mut self.cache.item_var), std::mem::take(&mut self.cache.solid));
         item_var.clear();
         solid.clear();
         let mut low_items = std::mem::take(&mut self.lamp_low.items);
         low_items.clear();
+        objects.clear();
         if n == 0 {
             self.lamp_low.items = low_items;
             (self.cache.item_var, self.cache.solid) = (item_var, solid);
@@ -511,7 +617,6 @@ impl Core {
         let size = wgpu::BufferSize::new((n * std::mem::size_of::<ObjectUniform>()) as u64).expect("objects size");
         // built on the CPU and copied in once: wgpu 30's mapped views are write-only
         // (`WriteOnly`), not a `&mut [u8]` to cast in place
-        objects.clear();
         {
             let of = fill::ObjectFrame {
                 camera,
@@ -534,6 +639,7 @@ impl Core {
             let tl = crate::classes::tl_masks_on(&self.enhancements);
             // (the environment faces' passes: every light in every mask, the shader still reads them; narrowed there a face of
             // monaco1's sequence lost a spot the full lights drew: `RE/notes/ENHANCEMENTS.md`)
+            let reverse_z = self.reverse_z();
             let env_full = self.env.building;
             let cull = (tl && (lights.spot.is_some() || lights.lamps_on)).then(|| light_mask::LightCull::new(f.scene));
             // ENHANCEMENT E9 (E9-FOLVAR): the lean receiver's tests (the main view only: the mirror's and the faces' families have no use
@@ -541,9 +647,16 @@ impl Core {
             let main_view = !f.with_sprites && f.depth_far == VIEW_FAR && !self.modes.no_reflections && !self.env.building;
             // (the view's clip transform: jittered in a temporal view, the boxes' slack covers that)
             let lean = lights.csm.as_ref().filter(|_| main_view).and_then(|c| folvar::LeanFrame::new(self, f.scene, n, camera, f.vp_j, c));
-            for (i, item) in f.scene.items.iter().take(n).enumerate() {
+            #[cfg(feature = "quest")]
+            let prelit_pass = self.stereo.as_ref().filter(|s| s.prelit && self.quest_mesh_pass());
+            for (i, draw) in draws.iter().enumerate() {
+                let item = &f.scene.items[draw.source as usize];
                 let mat = self.res.materials.get(item.material.0 as usize);
-                let mut o = fill::object_uniform(&of, i, item, mat.map(GpuMaterial::fill), draws[i].sky_on, &rx);
+                let mut o = fill::object_uniform(&of, draw.source as usize, item, mat.map(GpuMaterial::fill), draw.sky_on, &rx);
+                if reverse_z {
+                    // DX7 depth bias is signed in forward window depth.
+                    o.lit_dir[3] = -o.lit_dir[3];
+                }
                 let masks = cull.as_ref().map(|c| {
                     let mut m = c.masks(self.item_sphere(item).filter(|_| !env_full));
                     // (MONACO-LAMPS: a kind of light the frame does not draw has no bit: its loop is not in the shader, or runs 0 times)
@@ -572,13 +685,41 @@ impl Core {
                 {
                     var.0 |= fill::ItemVariant::LEAN;
                 }
+                #[cfg(feature = "quest")]
+                if let Some(s) = prelit_pass
+                    && super::stereo::prelit(&o, var, lights.spot.is_some() || lights.lamps_on,
+                        f.scene.headlight.is_some() && f.scene.headlight_decal, s.track_lights && masks.is_some())
+                    && !matches!(draw.group.group, Group::Layered { .. })
+                {
+                    // No cascades in these passes. Bit 5 selects the small shader,
+                    // bits 2 and 3 retain the light loops this item needs.
+                    let bits = if masks.is_some() { var.0 & 12 } else { 0 };
+                    if let Some([lamps, spots]) = masks && bits != 0 {
+                        // These items have no projector. Its spare row carries
+                        // exact integers (including lamps 24..31) without NaNs.
+                        o.shadow_v = [(lamps & 65535) as f32, (lamps >> 16) as f32, spots as f32, 0.];
+                    }
+                    var = fill::ItemVariant(fill::ItemVariant::LEAN | bits);
+                }
                 item_var.push(var);
-                solid.push(mat.is_some_and(|m| self.alpha_test_never_fails(m, &o, &draws[i])));
+                solid.push(mat.is_some_and(|m| self.alpha_test_never_fails(m, &o, draw)));
                 objects.push(o);
             }
         }
         crate::prof::cpu_count("n belt copies", 1);
         self.belt.write_buffer(encoder, &self.object_buf, 0, size).copy_from_slice(bytemuck::cast_slice(objects));
+        #[cfg(feature = "quest")]
+        if let Some(s) = &self.stereo && let Some(eye) = s.right {
+            let vp = eye.view_projection(self.reverse_z()).as_dmat4();
+            let bytes = wgpu::BufferSize::new((n * size_of::<glam::Mat4>()) as u64).unwrap();
+            let mut data = self.belt.write_buffer(encoder, &s.matrices, 0, bytes);
+            for (i, draw) in draws.iter().enumerate() {
+                let item = &f.scene.items[draw.source as usize];
+                let matrix = (vp * item.transform.as_dmat4()).as_mat4();
+                let start = i * size_of::<glam::Mat4>();
+                data.slice(start..start + size_of::<glam::Mat4>()).copy_from_slice(bytemuck::bytes_of(&matrix.to_cols_array()));
+            }
+        }
         (self.cache.item_var, self.cache.solid) = (item_var, solid);
         self.lamp_low.items = low_items;
     }
@@ -611,7 +752,7 @@ impl Core {
         let inv_vp = || *inv.get_or_init(|| vp_j.inverse());
         // ENHANCEMENT E13: light shafts of the main race view in the float image (E7 on, a sun point
         // in the scene): the depth is kept for the pass that reads it
-        let shafts = scene.shafts.filter(|_| self.enhancements.is_on(crate::E13) && self.cur_hdr.is_some() && !with_sprites && depth_far == VIEW_FAR).map(|mut s| {
+        let shafts = scene.shafts.filter(|_| self.enhancements.is_on(crate::E13) && self.cur_hdr.is_some() && !with_sprites && depth_far == VIEW_FAR).and_then(|s| s.for_view(vp_j)).map(|mut s| {
             // level 1 (subtle) / 2 (medium)
             s.strength *= crate::shaft_strength(self.enhancements.level(crate::E13));
             s
@@ -679,6 +820,7 @@ impl Core {
         let (tg, ms) = (&cx.tg, cx.tg.ms);
         let op = role.ops(&cx.facts);
         let clear = op.clear.then_some(cx.clear);
+        let far_depth = if self.reverse_z() { 0.0 } else { 1.0 };
         let colour = Some(wgpu::RenderPassColorAttachment {
             view: tg.color(),
             resolve_target: ms.filter(|_| op.resolve).map(|_| tg.view),
@@ -686,19 +828,28 @@ impl Core {
             depth_slice: None,
         });
         let [mv, reactive, tc] = temporal_attachments(cx.tcur, op.clear, op.store_extra);
+        #[cfg(feature = "quest")]
+        let mv = tg.coverage.as_ref().map(|c| c.attachment(role == StageRole::Main)).or(mv);
+        let count = if cx.tcur.is_some() { 4 } else if mv.is_some() { 2 } else { 1 };
         let atts = [colour, mv, reactive, tc];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(role.label()),
-            color_attachments: &atts[..if cx.tcur.is_some() { atts.len() } else { 1 }],
+            color_attachments: &atts[..count],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: tg.depth(),
-                depth_ops: Some(wgpu::Operations { load: if op.clear { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load }, store: if op.store_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
+                depth_ops: Some(wgpu::Operations {
+                    load: if op.clear { wgpu::LoadOp::Clear(far_depth) } else { wgpu::LoadOp::Load },
+                    store: if op.store_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: crate::prof::rp(role.stage().label()),
             occlusion_query_set: None,
-            multiview_mask: None,
+            multiview_mask: super::stereo::mask(self.is_multiview()),
         });
+        if let Some([x, y, w, h]) = cx.scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         if let Some((pipe, bg)) = pre {
             crate::gfx::draw_fullscreen(&mut pass, pipe, &[bg]);
         }
@@ -836,9 +987,31 @@ impl Core {
         scratch.sky_flags.clear();
         scratch.roles.clear();
         let n = scene.items.len().min(MAX_OBJECTS as usize);
+        // Keep the same mesh pipelines when the sun leaves the view. Skip the
+        // mask resolve and both light passes then, and omit the target entirely
+        // on tracks without a daytime sun.
+        #[cfg(feature = "quest")]
+        let shaft_mask = self.is_multiview() && scene.shafts.is_some() && self.shaft_mask_enabled(ms.map_or(1, |m| m.samples));
+        #[cfg(not(feature = "quest"))]
+        let shaft_mask = false;
         let white = self.res.white;
         self.sky_bind_group(white);
-        let Buckets { lists: buckets, soft_blended, blended_zwrite } = self.bucket_items(scene, n, tcur.is_some(), &mut scratch);
+        let lights = Lights {
+            // ENHANCEMENT E9: this frame's sun-shadow cascades (`None` = master's frame, no extra pass)
+            csm: self.csm_frame(scene, camera, aspect),
+            // ENHANCEMENT E15: this frame's headlight spots (`None` = master's frame)
+            spot: self.spot_frame(scene),
+            // ENHANCEMENT E23: this frame's street lamps
+            lamps_on: self.lamps_on(scene),
+            // ENHANCEMENT E43: this frame's contact shadows
+            contact_on: self.contact_on(scene),
+        };
+        // Shadow casters can be off camera. They, temporal history and the
+        // HDR motion pass still address instances by the original scene index.
+        let shadow_maps = lights.csm.is_some() || lights.spot.as_ref().is_some_and(|s| s.casts()) || self.lamp_shadows_on(scene);
+        let quest_mesh = self.quest_mesh_pass();
+        let compact = quest_mesh && !shadow_maps && tcur.is_none() && self.cur_hdr.is_none();
+        let Buckets { lists: buckets, soft_blended, blended_zwrite } = self.bucket_items(&d, n, tcur.is_some(), compact, &mut scratch);
 
         // ENHANCEMENT ENH-TEMPORAL: this frame's reprojection matrices (cleared in a frame without them: the object pass reads none)
         if let (Some(_), Some(tp)) = (tcur.as_ref(), self.taa.temporal.as_mut()) {
@@ -871,16 +1044,6 @@ impl Core {
         }
         drop(cpu);
         let cpu = crate::prof::cpu_span("encode: lights + pipelines");
-        let lights = Lights {
-            // ENHANCEMENT E9: this frame's sun-shadow cascades (`None` = master's frame, no extra pass)
-            csm: self.csm_frame(scene, camera, aspect),
-            // ENHANCEMENT E15: this frame's headlight spots (`None` = master's frame)
-            spot: self.spot_frame(scene),
-            // ENHANCEMENT E23: this frame's street lamps
-            lamps_on: self.lamps_on(scene),
-            // ENHANCEMENT E43: this frame's contact shadows
-            contact_on: self.contact_on(scene),
-        };
         // PERF (PERF-B): the parts whose light is off this frame (their uniform is cleared: the code would run for nothing)
         let shut = lights.shut_mask();
         // ENHANCEMENT E23 (E23-LOWRES): the reduced-size lamps' light pass this frame (its gate); a frame without it (the gate closed, not the
@@ -894,7 +1057,7 @@ impl Core {
         if n > 0 {
             // ENHANCEMENT E9 (E9-FOLVAR): whether items can take the lean receiver variant this frame (as `write_objects` decides)
             let lean = !with_sprites && depth_far == VIEW_FAR && !self.modes.no_reflections && !self.env.building && lights.csm.as_ref().is_some_and(|c| c.lean_view().is_some());
-            self.ensure_pipelines(ms.map_or(1, |m| m.samples), self.cur_hdr.is_some(), tcur.is_some(), shut, lean);
+            self.ensure_pipelines(ms.map_or(1, |m| m.samples), self.cur_hdr.is_some(), tcur.is_some(), shut, lean, shaft_mask);
             let main_view = !with_sprites && depth_far == VIEW_FAR && tcur.is_none() && !self.modes.no_reflections && !self.env.building;
             if lamp_low == 0 && main_view && lights.lamps_on && crate::classes::mesh_features(&self.enhancements) & crate::classes::feat::LAMPTEX != 0 {
                 self.lamp_low.sets = self.prewarm_lamp_low(ms.map_or(1, |m| m.samples), self.cur_hdr.is_some(), shut_low);
@@ -903,6 +1066,8 @@ impl Core {
         drop(cpu);
         let cpu = crate::prof::cpu_span("encode: globals + objects");
         let vp = camera.view_projection_mirrored(aspect, scene.mirror);
+        #[cfg(feature = "quest")]
+        let vp = self.eye.map_or(vp, |eye| eye.view_projection(self.reverse_z()));
         // ENHANCEMENT ENH-TEMPORAL: the main view's clip transform carries the sub-pixel jitter (`vp` stays the un-jittered one:
         // the vectors, the shadow fits, the lens flare's position); the passes that rebuild a position from the depth
         // image take the jittered one: the haze does; the corner shading (E14) does not (its rays are the pixel centres', the
@@ -915,23 +1080,48 @@ impl Core {
         // ENHANCEMENT E23 (E23-LOWRES): the items that can be drawn into the prepass
         let mut lamp_cand = Vec::new();
         if lamp_low > 0 {
-            lamp_cand.resize(n, false);
+            lamp_cand.resize(scratch.draws.len(), false);
             for &i in &buckets[DrawStage::Opaque as usize] {
                 let d = &scratch.draws[i as usize];
                 lamp_cand[i as usize] = !d.twice && d.group.depth_test && matches!(d.group.group, pipelines::Group::Opaque | pipelines::Group::AlphaToCoverage);
             }
         }
-        let f = FrameIn { scene, with_sprites, depth_far, n, tcur, vp_j, soft_split, env, near, lamp_low, lamp_cand: &lamp_cand };
+        let f = FrameIn { scene, with_sprites, depth_far, tcur, vp_j, soft_split, env, near, lamp_low, lamp_cand: &lamp_cand };
         self.write_globals(&mut encoder, &f, camera);
         self.write_objects(&mut encoder, &f, camera, &lights, &mut scratch);
         // ENHANCEMENT E1 (FOLIAGE-OVERDRAW): an alpha-tested opaque draw whose test can never fail takes the plain opaque pipeline
         // instead of the alpha-to-coverage one: the same picture, the GPU's hidden-surface removal kept. The draw order is the original's.
-        if self.pipes.multisampled && self.enhancements.is_on(crate::E1) {
+        #[cfg(feature = "quest")]
+        if self.is_multiview() {
+            static LOG: std::sync::Once = std::sync::Once::new();
+            if !LOG.is_completed() || crate::quest_trace::id() != 0 {
+                let visible = buckets.iter().map(Vec::len).sum::<usize>();
+                let prelit = buckets.iter().flatten().filter(|&&i| self.cache.item_var[i as usize].0 & fill::ItemVariant::LEAN != 0).count();
+                crate::quest_trace::change(|f| { f.visible = visible; f.prelit = prelit; });
+                LOG.call_once(|| tracing::info!(n, visible, prelit, uploaded = scratch.draws.len(), "Quest stereo material paths"));
+            }
+        }
+        // At one sample the alpha-tested group normally aliases Opaque.
+        // Only bypass discard for a disabled or provably redundant test.
+        let single = quest_mesh && !self.pipes.multisampled;
+        if single || (self.pipes.multisampled && self.enhancements.is_on(crate::E1)) {
             for &i in &buckets[DrawStage::Opaque as usize] {
                 let d = &mut scratch.draws[i as usize];
-                if d.group.group == pipelines::Group::AlphaToCoverage && !d.twice && self.cache.solid.get(i as usize).copied().unwrap_or(false) {
+                if !d.twice && d.group.group.can_skip_discard(single, self.cache.solid[i as usize]) {
                     d.group.group = pipelines::Group::Solid;
                 }
+            }
+        }
+        #[cfg(feature = "quest")]
+        if self.base_vertex && quest_mesh {
+            self.prepare_batches(&mut encoder, &buckets, &mut scratch);
+            if self.modes.no_reflections {
+                static LOG: std::sync::Once = std::sync::Once::new();
+                LOG.call_once(|| {
+                    let batches = scratch.draws.iter().filter(|d| d.batch.is_some()).count();
+                    let prelit = self.cache.item_var.iter().filter(|v| v.0 & fill::ItemVariant::LEAN != 0).count();
+                    tracing::info!(n, uploaded = scratch.draws.len(), prelit, batches, "Quest mirror material paths");
+                });
             }
         }
         // TEST GLUE (`--perf-bench`): the stage marks of the frame (nothing is recorded without the bench)
@@ -942,7 +1132,7 @@ impl Core {
         // ENHANCEMENT E9 / E15 / E47: the frame's casters, collected once for every shadow map that draws this frame
         let mut casters = std::mem::take(&mut scratch.casters);
         casters.clear();
-        if lights.csm.is_some() || lights.spot.as_ref().is_some_and(|s| s.casts()) || self.lamp_shadows_on(scene) {
+        if shadow_maps {
             self.frame_casters(scene, n, &mut casters);
         }
         // ENHANCEMENT E9: the shadow cascades, before the passes that read them
@@ -971,15 +1161,36 @@ impl Core {
         let c = clear_color;
         let clear = wgpu::Color { r: c[0], g: c[1], b: c[2], a: c[3] };
         let probe = scene.lens_probe.filter(|_| can_copy);
+        #[cfg(feature = "quest")]
+        let probe = crate::quest_pose::lens_probe(self.eye.as_ref(), probe);
         let overlay = !buckets[DrawStage::Overlay as usize].is_empty();
         let post = self.post_flags(&f, camera, overlay, lights.spot.is_some(), ms.is_some());
-        let tg = FrameTargets { view, target, depth_view, ms };
+        #[cfg(feature = "quest")]
+        let quest_sun = scene.shafts.filter(|_| {
+            self.cur_hdr.is_none() && depth_far == VIEW_FAR && self.enhancements.is_on(crate::E13)
+        });
+        #[cfg(feature = "quest")]
+        let quest_rays = quest_sun.and_then(|sun| self.tracked_shafts(sun));
+        #[cfg(feature = "quest")]
+        let post = PostFlags { keep_depth: post.keep_depth || (!shaft_mask && quest_rays.is_some()), ..post };
+        #[cfg(feature = "quest")]
+        let coverage = shaft_mask.then(|| self.shaft_coverage(target, quest_rays.is_some()));
+        let tg = FrameTargets { view, target, depth_view, ms,
+            #[cfg(feature = "quest")]
+            coverage,
+        };
         let tcur = f.tcur.as_ref();
         // ENHANCEMENT ENH-TEMPORAL: the object bind group that has the matrices; master's in master's frame
         let object_bg = tcur.map_or_else(|| self.object_bg.clone(), |t| t.objects_bg.clone());
+        #[cfg(feature = "quest")]
+        let object_bg = if self.is_multiview() { self.stereo.as_ref().unwrap().objects.clone() } else { object_bg };
         let facts = PassFacts { overlay, split, shafts_ms: post.shafts_ms, post_depth: post.post_depth, keep_depth: post.keep_depth, near: self.env.near_pass };
-        let cx = StageCtx { tg, tcur, object_bg: &object_bg, draws: &scratch.draws, buckets: &buckets, clear, facts };
+        let cx = StageCtx { tg, tcur, scissor: scene.mesh_scissor, object_bg: &object_bg, draws: &scratch.draws, buckets: &buckets, clear, facts };
         let tg = &cx.tg;
+        #[cfg(feature = "quest")]
+        if self.is_multiview() && quest_sun.is_some() && quest_rays.is_none() {
+            self.prepare_tracked_shafts(tg.shaft_input(), target.format());
+        }
         // The lens flare's reference (0x460290 at 0x4603FF): the block as the sky pass leaves it with
         // the sun drawn — the stage with no depth test (the sky layers and the sun) alone, drawn
         // ahead of the frame proper into the same target, which the main pass then clears.
@@ -1045,7 +1256,30 @@ impl Core {
             self.stage_pass(&mut encoder, &cx, StageRole::Overlay, &self.globals_bg, shafts_fold.as_ref());
             crate::prof::mark(&mut encoder, Stage::Overlay);
         }
-        self.sprite_pass(&mut encoder, scene, n_sprites, view, depth_view);
+        #[cfg(feature = "quest")]
+        if let Some(rays) = quest_rays {
+            self.draw_tracked_shafts(&mut encoder, rays, tg.shaft_input(), view, target.format());
+            crate::prof::mark(&mut encoder, Stage::Shafts);
+        }
+        #[cfg(feature = "quest")]
+        if self.is_multiview() && n_sprites > 0 {
+            // The flat HUD uses a different screen-plane transform per eye.
+            // It is composited after MSAA resolve. Clear its private depth per layer.
+            let layer = |tex: &wgpu::Texture, i| tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1),
+                ..Default::default()
+            });
+            let depth = layer(depth_view.texture(), 0);
+            self.sprite_pass(&mut encoder, scene, n_sprites, &layer(target, 0), &depth);
+            let left = self.eye;
+            self.eye = self.stereo.as_ref().unwrap().right;
+            self.upload_sprites(&mut encoder, scene, true, aspect, &mut scratch.sprites);
+            self.sprite_pass(&mut encoder, scene, n_sprites, &layer(target, 1), &depth);
+            self.eye = left;
+        }
+        if !self.is_multiview() {
+            self.sprite_pass(&mut encoder, scene, n_sprites, view, depth_view);
+        }
         if n_sprites > 0 {
             crate::prof::mark(&mut encoder, Stage::Sprites);
         }
@@ -1081,12 +1315,19 @@ pub(super) struct FrameTargets<'a> {
     pub target: &'a wgpu::Texture,
     pub depth_view: &'a wgpu::TextureView,
     pub ms: Option<&'a Ms>,
+    #[cfg(feature = "quest")]
+    coverage: Option<super::quest_shafts::Coverage>,
 }
 
 impl<'a> FrameTargets<'a> {
     /// The colour the passes draw into: the samples of a multisampled frame, else `view`.
     fn color(&self) -> &'a wgpu::TextureView {
         self.ms.map_or(self.view, |m| &m.color)
+    }
+
+    #[cfg(feature = "quest")]
+    fn shaft_input(&self) -> &wgpu::TextureView {
+        self.coverage.as_ref().map_or_else(|| self.depth(), |c| &c.resolved)
     }
 
     /// The depth the passes test: the samples' of a multisampled frame, else `depth_view`.
@@ -1121,8 +1362,6 @@ struct FrameIn<'a> {
     with_sprites: bool,
     /// the far plane the game's depth bias is scaled with
     depth_far: f32,
-    /// the items drawn (at most `MAX_OBJECTS`)
-    n: usize,
     /// ENHANCEMENT ENH-TEMPORAL: the temporal main view's targets (`None` = master's frame)
     tcur: Option<crate::temporal::Cur>,
     /// the main view's clip transform (ENHANCEMENT ENH-TEMPORAL: jittered in a temporal main view)
@@ -1278,6 +1517,7 @@ impl StageRole {
 
 /// What every [`Core::stage_pass`] of one `encode_frame` shares.
 struct StageCtx<'a> {
+    scissor: Option<[u32; 4]>,
     tg: FrameTargets<'a>,
     tcur: Option<&'a crate::temporal::Cur>,
     object_bg: &'a wgpu::BindGroup,

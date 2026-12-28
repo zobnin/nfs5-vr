@@ -92,9 +92,13 @@ fn head_off(scene: &Scene) -> f32 {
 pub(super) fn globals_uniform(f: &GlobalsFrame) -> GlobalsUniform {
     let GlobalsFrame { scene, camera, vp_j, enh, hdr, no_reflections, refl_faces_done, probe_strength, soft_split, env, temporal, near } = *f;
     let (water_env, rain_env, p_fx) = (env.water, env.rain, env.p_fx);
+    let view = camera.view().to_cols_array_2d();
     GlobalsUniform {
         view_proj: vp_j.to_cols_array_2d(),
-        view: camera.view().to_cols_array_2d(),
+        right_view: [[0.0; 4]; 4],
+        right_pos: [0.0; 4],
+        view,
+        specular_view: view,
         sun_dir: scene.sun_direction.extend(0.0).to_array(),
         // .y the view's near plane (no longer read: the vertex stage holds a depth-bias pull at the clip's own near plane, the
         // original's screen z going to 0 or below — in front of everything, `RE/notes/thrash.md` §6)
@@ -392,6 +396,21 @@ fn lit_receiver(item: &DrawItem, csm_frame: Option<&CsmFill>, receives: impl Fn(
     }
 }
 
+// In VR the 45 mm near plane and full-detail distant cars expose the original
+// screen-space bias: at 40 m a single negative step brings a dial over 1 m
+// towards the camera. Limit each step to about 2 mm at the part's origin.
+// Use radial distance so looking to the side cannot change the layer order.
+fn draw_depth_offset(item: &DrawItem, material_bias: i32, camera: &Camera, a_game: f32, a_port: f32) -> f32 {
+    let bias = material_bias.saturating_add(item.depth_bias);
+    let original = depth_bias_offset(bias) * (a_port / a_game);
+    if !item.vr_exterior_car || bias == 0 {
+        return original;
+    }
+    let r2 = camera.position.distance_squared(item.transform.w_axis.truncate());
+    let limit = a_port * camera.near * 0.002 * (bias as f32).abs() / r2.max(1.0);
+    original.clamp(-limit, limit)
+}
+
 /// Item `i`'s [`ObjectUniform`]; `sky_tex`: the item's sky-map pass has its section map (`sky_tex_of`).
 pub(super) fn object_uniform(f: &ObjectFrame, i: usize, item: &DrawItem, mat: Option<MatFill>, sky_tex: bool, rx: &Receivers) -> ObjectUniform {
     let ObjectFrame { camera, depth_far, csm: csm_frame, soft_split, spots, contact_on, env, roles, motion_index, vp_j, lod_shift, near_own } = *f;
@@ -417,7 +436,7 @@ pub(super) fn object_uniform(f: &ObjectFrame, i: usize, item: &DrawItem, mat: Op
     // view-depth step `≈ b · 2^-15 · Z² / (near · A)` where they are not.
     let a_game = depth_far / (depth_far - camera.near);
     let a_port = camera.far / (camera.far - camera.near);
-    let pull = mat.map_or(0.0, |m| depth_bias_offset(m.depth_bias.saturating_add(item.depth_bias)) * (a_port / a_game));
+    let pull = mat.map_or(0.0, |m| draw_depth_offset(item, m.depth_bias, camera, a_game, a_port));
     // E9's receiver role, asked once for its two fields (`lit_d.w`, E15 / E23's `soft.z`)
     let role = std::cell::OnceCell::new();
     let receives = || *role.get_or_init(|| (rx.csm)(item));
@@ -526,6 +545,28 @@ mod tests {
     use super::*;
     use crate::{Fog, LayerLight, RainEdge, SkyMap, SunShadow};
     use glam::{Mat4, Vec3};
+
+    #[test]
+    fn full_detail_vr_car_keeps_its_dash_behind_the_bodywork() {
+        let cam = Camera { position: Vec3::ZERO, near: 0.045, far: 700., ..Camera::default() };
+        let a = cam.far / (cam.far - cam.near);
+        let depth = |z: f32| a * (1. - cam.near / z);
+        for z in [1., 10., 25., 40., 100., 200.] {
+            let mut item = DrawItem { transform: Mat4::from_translation(Vec3::Z * z), ..DrawItem::default() };
+            // The same draw from inside the cockpit keeps the original ordering.
+            assert_eq!(draw_depth_offset(&item, -3, &cam, a, a), depth_bias_offset(-3));
+            item.vr_exterior_car = true;
+            let shift = |b| draw_depth_offset(&item, b, &cam, a, a);
+            assert!(shift(-3) < shift(-2) && shift(-2) < shift(-1) && shift(-1) < shift(0));
+            assert_eq!(shift(0), 0.);
+            assert_eq!(shift(3), -shift(-3));
+            assert!(depth(z) + shift(-3) > depth(z - 0.25), "dial at {z} m covers the body");
+            assert!(depth(z) + shift(5) < depth(z + 0.25), "trim at {z} m sinks through the body");
+            if z == 1. {
+                assert_eq!(shift(-1), depth_bias_offset(-1));
+            }
+        }
+    }
 
     /// A scene with every input an enhancement reads set (wet, water, sun, flash, fog, headlight at full gain).
     fn busy_scene() -> Scene {

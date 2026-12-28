@@ -333,7 +333,7 @@ pub const FALLBACK_SET: &str = "sd6b";
 
 impl AiEngines {
     pub fn load(sounds_dir: &Path) -> anyhow::Result<Self> {
-        let viv = std::fs::read(sounds_dir.join("zzzwzzz.viv"))?;
+        let viv = std::fs::read(nfs_formats::ci_file::resolve_file(sounds_dir, "zzzwzzz.viv"))?;
         Bigf::parse(&viv)?; // fail early when the archive is unreadable
         let coll = std::fs::read(sounds_dir.join("SND_coll.bnk")).ok();
         let slot = |n: usize| -> Option<Arc<Clip>> {

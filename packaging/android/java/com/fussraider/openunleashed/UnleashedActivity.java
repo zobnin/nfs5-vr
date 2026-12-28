@@ -71,7 +71,7 @@ public class UnleashedActivity extends SDLActivity {
     /** the NsdManager's answer to the announcement: 1 registered, 0 failed */
     public static native void nativeNsd(int ok);
 
-    private static void setenv(String k, String v) {
+    protected static void setenv(String k, String v) {
         try {
             android.system.Os.setenv(k, v, true);
             Log.i(TAG, "env " + k + "=" + v);
@@ -450,6 +450,28 @@ public class UnleashedActivity extends SDLActivity {
 
     private void doCopyTree(Uri tree) throws Exception {
         String top = DocumentsContract.getTreeDocumentId(tree);
+        // A BIN/CUE folder is a single data track. Open only the data file
+        // granted by the picker, never a path supplied by a cue sheet.
+        Doc image = null;
+        int candidates = 0;
+        boolean pc = false;
+        for (Doc entry : children(tree, top)) {
+            if (entry.name == null) continue;
+            String name = entry.name.toLowerCase(Locale.ROOT);
+            if (entry.dir && name.equals("gamedata")) pc = true;
+            if (!entry.dir && (name.endsWith(".iso") || name.endsWith(".bin"))) {
+                candidates++;
+                image = entry;
+            }
+        }
+        if (!pc && candidates == 1 && image != null) {
+            Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, image.id);
+            try (ParcelFileDescriptor fd = getContentResolver().openFileDescriptor(uri, "r")) {
+                if (fd == null) throw new java.io.IOException("No disc descriptor");
+                nativePicked(PICK_FILE, fd.detachFd());
+            }
+            return;
+        }
         String root = findRoot(tree, top, 0);
         Log.i(TAG, "folder pick: tree " + tree + ", top " + top + ", game root " + root);
         if (root == null) {

@@ -595,6 +595,8 @@ pub struct ReplaySetup {
     /// (0x4EEF39…0x4EEF5A), slot 19's slot 59 (0x43AEC4). Restored with the block like [`Self::cabrio_down`],
     /// in the same section; `None` = 0.
     pub passenger: Option<u32>,
+    /// Recorded car-info flags. Older recordings fall back to the launch's mission rules.
+    pub aids: Option<DriverAids>,
 }
 
 /// The tags of the trailing sections after the car records' (tag 2): the player's own record, the block's `SPEEDUNITS`,
@@ -603,6 +605,13 @@ const TAG_CAR_RECORD: u8 = 3;
 const TAG_SPEED_UNITS: u8 = 4;
 const TAG_DISPLAY: u8 = 5;
 const TAG_ROOF: u8 = 6;
+const TAG_DRIVER_AIDS: u8 = 7;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DriverAids {
+    pub traction: bool,
+    pub abs: bool,
+}
 
 /// The block offset of the Display globals `0x657DB8…0x657DF0` (ids 0x5B…0x69, `ReplaySetup::display`), less the
 /// block base `0x6573E8`.
@@ -1040,7 +1049,7 @@ impl ReplayFile {
             }
         }
         // the car-info records and the rest of the block: a second trailing section, marker 2
-        if s.player.is_some() || s.opponent_cars.is_some() || s.scene.is_some() || s.derby.is_some() || s.nocollision.is_some() || s.transmission.is_some() || s.opponent_transmission.is_some() || s.mission.is_some() || s.car_record.is_some() || s.speed_units.is_some() || s.display.is_some() || s.cabrio_down.is_some() {
+        if s.player.is_some() || s.opponent_cars.is_some() || s.scene.is_some() || s.derby.is_some() || s.nocollision.is_some() || s.transmission.is_some() || s.opponent_transmission.is_some() || s.mission.is_some() || s.car_record.is_some() || s.speed_units.is_some() || s.display.is_some() || s.cabrio_down.is_some() || s.aids.is_some() {
             if s.race_type.is_none() && s.fegame_type.is_none() && s.camera.is_none() {
                 // the first trailing section is the reader's way in: an empty one (all three absent)
                 o.extend_from_slice(&[1, 0xFF, 0xFF, 0]);
@@ -1109,6 +1118,9 @@ impl ReplayFile {
                 o.push(TAG_ROOF);
                 o.extend_from_slice(&r.to_le_bytes());
                 o.extend_from_slice(&s.passenger.unwrap_or(0).to_le_bytes());
+            }
+            if let Some(aids) = s.aids {
+                o.extend_from_slice(&[TAG_DRIVER_AIDS, u8::from(aids.traction), u8::from(aids.abs)]);
             }
         }
         o
@@ -1228,7 +1240,12 @@ impl ReplayFile {
             cabrio_down = Some(c.u32().ok()?);
             passenger = Some(c.u32().ok()?);
         }
-        Some(Self { setup: ReplaySetup { track, car, sim, car_id, paint, laps, opponents, traffic, cops, damage, backwards, mirror, seed, skill, driver_name, net, race_type, fegame_type, camera, player, opponent_cars, scene, derby, nocollision, transmission, opponent_transmission, mission, car_record, speed_units, display, cabrio_down, passenger, ..Default::default() }, final_tick, stream })
+        let aids = if tagged(c, TAG_DRIVER_AIDS)? {
+            Some(DriverAids { traction: flag(c)?, abs: flag(c)? })
+        } else {
+            None
+        };
+        Some(Self { setup: ReplaySetup { track, car, sim, car_id, paint, laps, opponents, traffic, cops, damage, backwards, mirror, seed, skill, driver_name, net, race_type, fegame_type, camera, player, opponent_cars, scene, derby, nocollision, transmission, opponent_transmission, mission, car_record, speed_units, display, cabrio_down, passenger, aids, ..Default::default() }, final_tick, stream })
     }
 }
 
@@ -1289,6 +1306,8 @@ pub mod snapshot {
     pub const CAR_TRANSMISSION: usize = 0x000C;
     pub const CAR_COLOUR: usize = 0x0010;
     pub const CAR_RAMPS: usize = 0x0014;
+    pub const CAR_TRACTION: usize = 0x0020;
+    pub const CAR_ABS: usize = 0x0024;
     pub const CAR_RAMPG: usize = 0x0018;
     pub const CAR_RAMPB: usize = 0x001C;
     /// `.DRIVERNAME` (id 0x13B, §16.2): a NUL-terminated name; the next registered field,
@@ -1813,6 +1832,10 @@ pub fn original_rpl_car(
     }
     if setup.net.as_ref().is_none_or(|n| n.own_words.is_empty()) {
         put(&mut out, base + f::CAR_TYPE, setup.car_id as u32);
+        if let Some(aids) = setup.aids {
+            put(&mut out, base + f::CAR_TRACTION, u32::from(aids.traction));
+            put(&mut out, base + f::CAR_ABS, u32::from(aids.abs));
+        }
     }
     // the three flags as the car-info holds them — the port wrote `.RAMPS = 1` and nothing else
     // (until the audit of 2026-09-26)
@@ -1911,6 +1934,10 @@ pub fn parse_original_rpl(data: &[u8]) -> Option<(ReplaySetup, u64, Vec<u8>)> {
         // port wrote before them holds 0 there, which is what a launch without `Car.Roof` down or a passenger leaves)
         cabrio_down: recorded_car.as_ref().map(|_| u32at(local_base + f::CAR_CABRIODOWN)),
         passenger: recorded_car.as_ref().map(|_| u32at(local_base + f::CAR_PASSENGER)),
+        aids: recorded_car.as_ref().map(|_| DriverAids {
+            traction: u32at(local_base + f::CAR_TRACTION) != 0,
+            abs: u32at(local_base + f::CAR_ABS) != 0,
+        }),
     };
     let final_tick = u32at(SNAPSHOT_LEN) as u64;
     let stream = data[SNAPSHOT_LEN + 4..].to_vec();
@@ -2738,6 +2765,22 @@ mod tests {
         // garbage of every size around the fixed header
         for n in [0, 1, 7, 11, 15, 16, 17, 40, 1000] {
             assert_eq!(ReplayFile::parse(&vec![0xA5; n]), None);
+        }
+    }
+
+    #[test]
+    fn driver_aids_round_trip_independently_in_both_replay_formats() {
+        let car = RplCar { sound: "test".into(), ..Default::default() };
+        for traction in [false, true] {
+            for abs in [false, true] {
+                let aids = Some(DriverAids { traction, abs });
+                let setup = ReplaySetup { aids, ..Default::default() };
+                let rpl = original_rpl_car(&setup, 9, &[1], Ramp::default(), 1, &|_| None, Some(&car));
+                assert_eq!(parse_original_rpl(&rpl).unwrap().0.aids, aids);
+                let bytes = ReplayFile { setup, final_tick: 9, stream: vec![1] }.write();
+                assert_eq!(ReplayFile::parse(&bytes).unwrap().setup.aids, aids);
+                assert!(ReplayFile::parse(&bytes[..bytes.len() - 1]).is_none());
+            }
         }
     }
 

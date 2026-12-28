@@ -27,7 +27,7 @@ impl App {
     /// stock ids against outside the career, where [`CareerTables`](nfs_game::career::CareerTables)
     /// (and its own already-parsed copy) is not loaded. `specs.rs:49`.
     pub(crate) fn fe_parts_table(&self) -> Vec<nfs_formats::career::Part> {
-        nfs_formats::career::parse_parts(&std::fs::read(self.paths.fe_data().join("Data").join("nfs5.prt")).unwrap_or_default()).unwrap_or_default()
+        nfs_formats::career::parse_parts(&std::fs::read(self.paths.fe_table("nfs5.prt")).unwrap_or_default()).unwrap_or_default()
     }
 
     /// The block `[0x690410]` as it stands: the series', else the one the profile's `Knockout`
@@ -921,7 +921,7 @@ pub(crate) fn derby_damage_total(zones: &[f32; 10]) -> i32 {
 
 /// `FEData/Data/nfs5.car` as parsed records; empty when the file is missing or does not parse.
 pub(crate) fn car_catalog(paths: &GamePaths) -> Vec<nfs_formats::fedata::CarCatalogEntry> {
-    nfs_formats::fedata::parse_car_catalog(&std::fs::read(paths.fe_data().join("Data").join("nfs5.car")).unwrap_or_default()).unwrap_or_default()
+    nfs_formats::fedata::parse_car_catalog(&std::fs::read(paths.fe_table("nfs5.car")).unwrap_or_default()).unwrap_or_default()
 }
 
 #[cfg(test)]

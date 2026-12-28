@@ -56,7 +56,10 @@ pub(crate) fn prefer_dx12_over(vendor: u32, device_type: wgpu::DeviceType, backe
 impl Core {
     /// The instance, the surface and the adapter, the device and its queue, the surface's configuration and what the adapter
     /// can do (E1's sample counts, E7's float target, E33's extended range).
-    pub(super) fn create_device(window: Arc<Window>) -> Result<DeviceSetup> {
+    pub(super) fn create_device(window: Arc<Window>,
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        boot: Option<&crate::quest::Bootstrap>,
+    ) -> Result<DeviceSetup> {
         let size = window.inner_size();
         // PLATFORM GLUE (shader cache): the Direct3D 12 compiled-shader folder, before any device exists
         crate::shader_cache::before_instance();
@@ -110,7 +113,7 @@ impl Core {
             Ok((instance, surface, adapter))
         };
         let dxc_path = win_dxc_path();
-        let (instance, surface, adapter) = match wgpu::Backends::from_env() {
+        let desktop = || -> Result<_> { Ok(match wgpu::Backends::from_env() {
             Some(chosen) => open(chosen, dxc_path.as_deref())?,
             None => match open(wgpu::Backends::METAL | wgpu::Backends::PRIMARY, dxc_path.as_deref()) {
                 Ok(found) if found.2.get_info().device_type == wgpu::DeviceType::Cpu => {
@@ -136,7 +139,14 @@ impl Core {
                     open(wgpu::Backends::GL, dxc_path.as_deref())?
                 }
             },
+        }) };
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        let (instance, surface, adapter) = match boot {
+            Some(xr) => xr.adapter(window.clone())?,
+            None => desktop()?,
         };
+        #[cfg(not(all(target_os = "android", feature = "quest")))]
+        let (instance, surface, adapter) = desktop()?;
         // diagnostics (port-own, `open-unleashed.log`): every adapter the instance sees, the chosen one with
         // its features / limits, so a failure on another machine can be read from the log
         let mut hardware: Vec<String> = Vec::new();
@@ -172,13 +182,13 @@ impl Core {
         // read, and the next start then runs in safe mode (`guard.rs` in the application). PASSTHROUGH_SHADERS (E37 FSR's SPIR-V passthrough)
         // is no longer requested by default (opt in with `NFS_FSR_PASSTHROUGH=1`): FSR runs through naga, bit-identical (ENH-FSR3)
         tracing::info!(minimal = minimal_profile, "requesting the device (if the log ends here, the driver crashed creating it: the next start runs in safe mode)");
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let desc = wgpu::DeviceDescriptor {
             label: Some("nfs-renderer"),
             // ENHANCEMENT E1 asks the adapter which sample counts a format has (2× and 8× need this
             // feature to be reported); it changes nothing a draw does. ENHANCEMENT E41: `TEXTURE_COMPRESSION_BC` (Metal on Apple Silicon and
             // Intel Macs, Vulkan / Direct3D 12 on desktop GPUs report it) lets the HD pack's BC7 textures upload as they are; without it the
             // game decodes them on the CPU
-            required_features: if minimal_profile { wgpu::Features::empty() } else { (adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::CLEAR_TEXTURE)) | if adapter.get_info().backend == wgpu::Backend::Vulkan && crate::dbg::flags().fsr_passthrough { adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS } else { wgpu::Features::empty() } | if crate::prof::request_timestamps() { adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) } else { wgpu::Features::empty() } | crate::shader_cache::features(&adapter) },
+            required_features: if minimal_profile { wgpu::Features::empty() } else { (adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::CLEAR_TEXTURE)) | if adapter.get_info().backend == wgpu::Backend::Vulkan && crate::dbg::flags().fsr_passthrough { adapter.features() & wgpu::Features::PASSTHROUGH_SHADERS } else { wgpu::Features::empty() } | if crate::prof::request_timestamps() { adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING) } else { wgpu::Features::empty() } | crate::shader_cache::features(&adapter) | super::stereo::features(&adapter) },
             // PLATFORM GLUE (shader cache): `PIPELINE_CACHE` (Vulkan, when the cache is on) only lets pipelines be built from a
             // cache; it changes nothing a pipeline does
             // ENHANCEMENT E37: FSR 3.1 also takes `TEXTURE_FORMAT_16BIT_NORM` (its Lanczos LUT is `R16Snorm`) and `FLOAT32_FILTERABLE`
@@ -190,14 +200,24 @@ impl Core {
                 let have = adapter.limits();
                 let mut l = wgpu::Limits::default();
                 if !minimal_profile {
+                    if !super::stereo::features(&adapter).is_empty() {
+                        l.max_multiview_view_count = 2;
+                    }
                     l.max_storage_textures_per_shader_stage = have.max_storage_textures_per_shader_stage.min(8);
                     l.max_compute_workgroup_storage_size = have.max_compute_workgroup_storage_size.min(32768);
                 }
                 l
             },
             ..Default::default()
-        }))
-        .context("request device")?;
+        };
+        let request = || pollster::block_on(adapter.request_device(&desc)).context("request device");
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        let (device, queue) = match boot {
+            Some(xr) => xr.device(&adapter, &desc)?,
+            None => request()?,
+        };
+        #[cfg(not(all(target_os = "android", feature = "quest")))]
+        let (device, queue) = request()?;
         // A GPU error never stops the game: wgpu's default for an error no scope caught is a panic, which closes a GUI release silently.
         device.on_uncaptured_error(Arc::new(gpu_error));
         device.set_device_lost_callback(|reason, msg| tracing::error!(?reason, "wgpu device lost: {msg}"));
@@ -221,6 +241,8 @@ impl Core {
             .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
             .or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()))
             .unwrap_or(caps.formats[0]);
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        let format = if boot.is_some() { wgpu::TextureFormat::Rgba8Unorm } else { format };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -238,7 +260,11 @@ impl Core {
         let edr = crate::edr::Edr::probe(&surface, &adapter, &caps);
         let present_modes = caps.present_modes.clone();
         tracing::info!(present_modes = ?present_modes, "surface present modes");
-        surface.configure(&device, &config);
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        let use_surface = boot.is_none();
+        #[cfg(not(all(target_os = "android", feature = "quest")))]
+        let use_surface = true;
+        if use_surface { surface.configure(&device, &config); }
         crate::present::set_mode(config.present_mode, &present_modes);
         let ms_supported = {
             let col = adapter.get_texture_format_features(format).flags;

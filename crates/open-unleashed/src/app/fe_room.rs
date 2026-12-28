@@ -1136,7 +1136,7 @@ impl App {
         };
         let paths = &self.paths;
         let table = self.fe.trk_table.get_or_insert_with(|| {
-            std::fs::read(paths.fe_data().join("Data").join("nfs5.trk")).ok().and_then(|d| nfs_formats::career::parse_track_table(&d).ok()).unwrap_or_default()
+            std::fs::read(paths.fe_table("nfs5.trk")).ok().and_then(|d| nfs_formats::career::parse_track_table(&d).ok()).unwrap_or_default()
         });
         Some((table.iter().find(|t| t.file.eq_ignore_ascii_case(&file))?.clone(), rev, mir))
     }
@@ -1322,6 +1322,8 @@ impl App {
                     }
                     screen(&mut v, l, sel);
                 }
+                #[cfg(feature = "quest")]
+                self.quest_control_sprites(&mut v, aspect);
                 // a dialog over everything (§4.147)
                 if let Some((d, _)) = &self.fe.dialog {
                     v.extend(l.dialog_sprites(d, aspect, &self.fe.strings, self.fe.mouse_down));
@@ -1333,6 +1335,10 @@ impl App {
                 let shape = drawn.iter().filter_map(|u| u.cursor_request()).max();
                 for u in &drawn {
                     u.hold_cursor(false);
+                }
+                #[cfg(feature = "quest")]
+                if nfs_renderer::quest_active() {
+                    self.quest_keyboard(&mut v, aspect);
                 }
                 if let Some(shape) = shape {
                     l.pointer_sprite(&mut v, aspect, shape);

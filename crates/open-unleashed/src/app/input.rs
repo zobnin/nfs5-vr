@@ -2,6 +2,105 @@
 
 use crate::*;
 
+fn sell_price_dialog(text: String, now: u32, suggested: Option<u32>) -> nfs_game::dialog::Dialog {
+    let mut d = nfs_game::dialog::Dialog::input(text, true, 8);
+    // Raising an input dialog clears its field. Fill it once and leave
+    // subsequent edits, OK and Cancel to the regular dialog handlers.
+    d.raise(now);
+    if let (Some(price), Some(field)) = (suggested, &mut d.field) {
+        field.text = price.to_string();
+    }
+    d
+}
+
+#[test]
+fn sell_price_is_editable_and_waits_for_confirmation() {
+    for (suggestion, expected) in [(None, ""), (Some(10_295), "10295"), (Some(99_999_999), "99999999")] {
+        let mut d = sell_price_dialog(String::new(), 0, suggestion);
+        d.tick(64);
+        assert_eq!(d.take_answer(), None);
+        assert_eq!(d.field.as_ref().unwrap().text, expected);
+        for button in [0, 1] {
+            let mut clicked = d.clone();
+            let (x, y, _, _) = clicked.button_rect(button, 12.0);
+            clicked.pointer(x + 1.0, y + 1.0, 12.0);
+            clicked.release();
+            clicked.tick(65);
+            assert_eq!(clicked.take_answer(), Some(button == 0));
+            assert_eq!(clicked.field.unwrap().text, expected);
+        }
+    }
+    let mut d = sell_price_dialog(String::new(), 0, Some(10_295));
+    d.backspace();
+    d.type_char('7');
+    d.tick(64);
+    assert_eq!(d.field.unwrap().text, "10297");
+}
+
+/// A dialog owns the entire pointer gesture, including misses and its fade-out.
+/// The release point may differ from the last hover (controller jitter or a
+/// scripted click with no preceding move).
+#[derive(Debug, PartialEq)]
+enum ButtonRoute {
+    Screen,
+    Consumed,
+    DialogSound(u8),
+}
+
+fn dialog_button(
+    dialog: Option<&mut nfs_game::dialog::Dialog>,
+    captured: &mut bool,
+    down: bool,
+    hit: Option<(f32, f32, f32)>,
+) -> ButtonRoute {
+    let held = std::mem::replace(captured, down && dialog.is_some());
+    let Some(d) = dialog else {
+        return if held && !down { ButtonRoute::Consumed } else { ButtonRoute::Screen };
+    };
+    if !down && held && d.up && let Some((x, y, text_height)) = hit {
+        d.pointer(x, y, text_height);
+        if let Some(sound) = d.release() {
+            return ButtonRoute::DialogSound(sound);
+        }
+    }
+    ButtonRoute::Consumed
+}
+
+#[test]
+fn sell_dialog_owns_misses_buttons_and_fade_out() {
+    use ButtonRoute::*;
+    let mut held = false;
+    let mut d = sell_price_dialog(String::new(), 0, Some(11_325));
+    d.tick(64);
+    let (x, y, w, h) = d.button_rect(0, 12.0);
+    let ok = Some((x + w / 2.0, y + h / 2.0, 12.0));
+    let miss = Some((x + w + 1.0, y + 1.0, 12.0));
+    d.pointer(x + 1.0, y + 1.0, 12.0);
+    assert_eq!(dialog_button(Some(&mut d), &mut held, true, ok), Consumed);
+    assert_eq!(dialog_button(Some(&mut d), &mut held, false, miss), Consumed);
+    d.tick(65);
+    assert_eq!(d.take_answer(), None);
+    for i in [0, 1] {
+        let mut dialog = d.clone();
+        let (x, y, _, _) = dialog.button_rect(i, 12.0);
+        let button = Some((x + 1.0, y + 1.0, 12.0));
+        assert_eq!(dialog_button(Some(&mut dialog), &mut held, true, button), Consumed);
+        assert_eq!(dialog_button(Some(&mut dialog), &mut held, false, button), DialogSound(5));
+        dialog.tick(66);
+        assert_eq!(dialog.take_answer(), Some(i == 0));
+        assert!(!dialog.up && !dialog.gone());
+        assert_eq!(dialog_button(Some(&mut dialog), &mut held, true, ok), Consumed);
+        assert_eq!(dialog_button(Some(&mut dialog), &mut held, false, ok), Consumed);
+        dialog.tick(70);
+        assert_eq!(dialog.take_answer(), None);
+    }
+    // A pad key can close the dialog while the trigger is held.
+    assert_eq!(dialog_button(Some(&mut d), &mut held, true, ok), Consumed);
+    assert_eq!(dialog_button(None, &mut held, false, ok), Consumed);
+    assert_eq!(dialog_button(None, &mut held, true, ok), Screen);
+    assert_eq!(dialog_button(None, &mut held, false, ok), Screen);
+}
+
 impl App {
     /// Menu navigation shared by the keyboard and the gamepad.
     /// The keyboard's and the gamepad's menu keys go to the layout screen on show
@@ -406,9 +505,9 @@ impl App {
                     if can {
                         let now = self.fe.layout_preview.as_ref().map(|l| l.ticks()).unwrap_or(0);
                         let text = self.fe.strings.get(800).unwrap_or_default().to_string();
-                        let mut d = nfs_game::dialog::Dialog::input(text, true, 8);
-                        d.raise(now);
-                        self.fe.dialog = Some((d, DialogFor::SellPrice));
+                        let suggested = self.career.as_ref().filter(|_| nfs_renderer::quest_active())
+                            .and_then(|cu| cu.career.suggested_asking_price(&cu.tables, garage_sel(cu)));
+                        self.fe.dialog = Some((sell_price_dialog(text, now, suggested), DialogFor::SellPrice));
                     } else {
                         self.fe_raise_dialog(nfs_game::dialog::DialogKind::One, 60, [702, 0], DialogFor::Notice);
                     }
@@ -748,6 +847,9 @@ impl App {
     /// 4's reposted move, 0x4DB119) and from the `NFS_FE_CLICKS=drag:…` diagnostic below, so a
     /// scripted drag steps the model exactly the way a real one does.
     pub(crate) fn fe_apply_combo_drag(&mut self) {
+        if !self.fe.mouse_down {
+            return;
+        }
         // `NFS5.CHRONICLESLIDER`'s knob (0x4D0F20) rides the same move events
         self.chronicle_slider_move();
         self.carsetup_slider_move();
@@ -765,15 +867,58 @@ impl App {
         }
     }
 
+    /// Stop every held widget before routing a release. This does not activate
+    /// anything, so it also handles a lost controller or a release off the panel.
+    /// A scrollbar drag consumes its release, even over the bottom bar.
+    pub(crate) fn fe_end_pointer_capture(&mut self) -> bool {
+        self.fe.mouse_down = false;
+        self.fe.setting_repeat = None;
+        self.fe.combo_arrow_repeat = None;
+        self.fe.chronicle_slider_drag = None;
+        self.fe.carsetup_slider_drag = None;
+        let dragged = self.fe.combo_drag.take().is_some();
+        if let Some(l) = self.fe.layout_preview.as_mut() {
+            l.set_pressed(false);
+            l.set_combo_scroll(None);
+            l.picture_release();
+        }
+        dragged
+    }
+
     /// The front end's left button, press or release — `window_event`'s own arm, and the
     /// `NFS_FE_CLICKS` screenshot diagnostic (tooling: a scripted click through the same path).
     pub(crate) fn fe_left_button(&mut self, event_loop: &LoopCtl, down: bool) {
-        if let Some(l) = self.fe.layout_preview.as_mut() {
-            l.set_pressed(down);
+        let dragged = if down {
+            self.fe.mouse_down = true;
+            false
+        } else {
+            self.fe_end_pointer_capture()
+        };
+        let hit = if !down && self.fe.dialog.is_some() && !self.fe_input_swallowed()
+            && let Some((x, y)) = self.fe.cursor
+            && let Some(l) = self.fe.layout_preview.as_ref().or(self.fe.layout_bottom.as_ref())
+        {
+            self.fe.dialog.as_ref().map(|(d, _)| (x, y, l.dialog_text_height(&d.text)))
+        } else {
+            None
+        };
+        let dialog = self.fe.dialog.as_mut().map(|(d, _)| d);
+        match dialog_button(dialog, &mut self.fe.dialog_press, down, hit) {
+            ButtonRoute::Screen => {}
+            ButtonRoute::Consumed => return,
+            ButtonRoute::DialogSound(sound) => {
+                self.fe_sound(sound as usize);
+                return;
+            }
         }
-        self.fe.mouse_down = down;
+        if dragged {
+            return;
+        }
+        if down && let Some(l) = self.fe.layout_preview.as_mut() {
+            l.set_pressed(true);
+        }
         // ISS4B-HUDDRAG: in a race the button also goes into the HUD's mailbox for the trays (0x435180 /
-        // 0x435200), whatever a dialog does with it
+        // 0x435200)
         self.hud_tray_button(down);
         if !down && self.hud_click(event_loop) {
             return;
@@ -786,14 +931,8 @@ impl App {
             return;
         }
         // 0x4D2850 drops the button, down and up alike, while a screen slides or the room
-        // is busy — before the dialog and the bar see it (`fe_input_swallowed`)
+        // is busy — before the bar sees it (`fe_input_swallowed`)
         if self.fe_input_swallowed() {
-            return;
-        }
-        // a dialog's input slot 3 (0x512F10) hands the event to its buttons first, and
-        // stops at the one that takes it (slot 9, 0x515130)
-        if !down && let Some((d, _)) = self.fe.dialog.as_mut() && let Some(s) = d.release() {
-            self.fe_sound(s as usize);
             return;
         }
         // the bottom bar is a screen of its own, and its buttons navigate on the release
@@ -803,43 +942,14 @@ impl App {
         if down {
             self.chronicle_slider_press();
             self.carsetup_slider_press();
-        } else {
-            self.fe.chronicle_slider_drag = None;
-            self.fe.carsetup_slider_drag = None;
-        }
-        // `NFS5.ChroniclePicture` drags its picture about: slot 5 takes hold, slot 8
-        // pans, slot 9 lets go (§4.119)
-        if let Some((cx, cy)) = self.fe.cursor {
-            let hit = self
-                .fe.layout_preview
-                .as_ref()
-                .and_then(|l| l.hovered())
-                .filter(|i| self.fe.layout_preview.as_ref().and_then(|l| l.class_of(*i)).as_deref() == Some("NFS5.ChroniclePicture"));
-            if let Some(l) = self.fe.layout_preview.as_mut() {
-                match (down, hit) {
-                    (true, Some(i)) => l.picture_press(i, cx, cy),
-                    (false, _) => l.picture_release(),
-                    _ => {}
-                }
+            // NFS5.ChroniclePicture starts dragging on a press over its picture.
+            if let Some((cx, cy)) = self.fe.cursor
+                && let Some(l) = self.fe.layout_preview.as_mut()
+                && let Some(i) = l.hovered()
+                && l.class_of(i).as_deref() == Some("NFS5.ChroniclePicture")
+            {
+                l.picture_press(i, cx, cy);
             }
-        }
-        if !down {
-            // 0x4C1FB0: the release hands `[this+0x14C]` to 0x5292D0 and zeroes it
-            self.fe.setting_repeat = None;
-            // 0x4DB180: same shape, for the combo drop-down's own scrollbar arrow — unconditional
-            // like `setting_repeat` above, so a release with the pointer carried
-            // off the arrow entirely (where `combo_scroll_at` below finds nothing) still stops it.
-            self.fe.combo_arrow_repeat = None;
-        }
-        // A scrollbar drag holds the combo's own focus and, with it, the window's capture
-        // (§4.57) — every event until the release is the scrollbar's, not whatever the pointer
-        // now sits over, so the release ends the drag right here even when it has carried the
-        // pointer off the bar entirely (where `combo_scroll_at` below would find nothing).
-        if !down && self.fe.combo_drag.take().is_some() {
-            if let Some(l) = self.fe.layout_preview.as_mut() {
-                l.set_combo_scroll(None);
-            }
-            return;
         }
         // `FeListScrollBar::onPress` 0x4DB040: the hit test first, then the jump table at
         // 0x4DB164. Arms 1 and 2 step the list and swallow the press — the drop-down must

@@ -89,23 +89,28 @@ impl Core {
         // MSAA; E1's level is overridden for this frame, the setting is not changed)
         self.up.frame_no += 1;
         // ENHANCEMENT E37: FSR 3.1 (built here at first use) replaces MSAA, E34's scaler, E3's scale and E35's SMAA
-        let fsr = self.enh_temporal_up(scene, hdr.is_some());
+        // Stereo has a fixed eye size and cannot share one temporal history between eyes.
+        #[cfg(feature = "quest")]
+        let stereo = self.eye.is_some();
+        #[cfg(not(feature = "quest"))]
+        let stereo = false;
+        let fsr = if stereo { None } else { self.enh_temporal_up(scene, hdr.is_some()) };
         self.up.temporal_active = fsr.is_some();
-        let temporal = self.temporal_frame(scene, hdr.is_some());
+        let temporal = !stereo && self.temporal_frame(scene, hdr.is_some());
         // ENHANCEMENT E34: the upscaler's internal scale replaces E3's
-        let up = if fsr.is_some() { None } else { self.enh_upscale(scene) };
+        let up = if stereo || fsr.is_some() { None } else { self.enh_upscale(scene) };
         self.up.upscale_active = up.is_some();
         let (samples, scale) = (if temporal { 1 } else { self.enh_samples(hdr.is_some()) }, fsr.or(up).unwrap_or_else(|| self.enh_scale()));
         // PORT-DEVIATION D11: a race at a picked mode draws its 3D image at the mode's height (`set_mode_frame`);
         // an upscaler (E34 / E37) keeps its own internal size
-        let scale = if fsr.is_none() && up.is_none() { scale * self.mode_frame_scale(out.height, scene) } else { scale };
+        let scale = if stereo { 1.0 } else if fsr.is_none() && up.is_none() { scale * self.mode_frame_scale(out.height, scene) } else { scale };
         // ENHANCEMENT E35: SMAA needs the tone-mapped image of the scaled path (the 3D image, then the blit)
         let smaa = self.enh_smaa(scene) && fsr.is_none();
         if samples > 1 || scale != 1.0 || hdr.is_some() || smaa {
             self.encode_enhanced(scene, camera, out, EnhancedFrame { samples, scale, hdr, temporal });
             return;
         }
-        let split = self.gamma_begin(&out);
+        let split = self.gamma_begin(&out, scene);
         self.encode_frame(FrameDesc { scene, clear: scene.clear_color, with_sprites: true, camera, view: &split.dest, target: &split.dest_tex, can_copy: split.dest_copy, depth, aspect, depth_far: VIEW_FAR, ms: None });
         self.gamma_finish(split, target);
     }
@@ -281,6 +286,9 @@ impl Core {
     /// PORT-DEVIATION D11: the 3D image's scale for the race's mode (a window or full screen) — the mode's height over the
     /// frame's (`out_height`), at most 1; 1 without a mode, for a frame with no 3D view (the front end, a 2D screen).
     pub(super) fn mode_frame_scale(&self, out_height: u32, scene: &Scene) -> f32 {
+        // A legacy PC display mode must never downsample the headset images.
+        #[cfg(feature = "quest")]
+        if self.eye.is_some() { return 1.0; }
         match self.mode_frame {
             Some((_, h)) if scene.eye && !scene.items.is_empty() && out_height > h && h > 0 => h as f32 / out_height as f32,
             _ => 1.0,
@@ -298,7 +306,8 @@ impl Core {
         if samples <= 1 {
             return None;
         }
-        let key = (width, height, samples | if hdr { HDR_KEY as u32 } else { 0 });
+        let stereo = self.is_multiview();
+        let key = (width, height, samples | if hdr { HDR_KEY as u32 } else { 0 } | (u32::from(stereo) << 16));
         if self.cache.ms.len() > TARGET_CACHE_SIZES && !self.cache.ms.contains_key(&key) {
             self.cache.ms.clear();
         }
@@ -313,12 +322,12 @@ impl Core {
                     device
                         .create_texture(&wgpu::TextureDescriptor {
                             label: Some(label),
-                            size: kit::extent(width, height),
+                            size: wgpu::Extent3d { width, height, depth_or_array_layers: if stereo { 2 } else { 1 } },
                             mip_level_count: 1,
                             sample_count: samples,
                             dimension: wgpu::TextureDimension::D2,
                             format,
-                            // the depth of a multisampled pass is read by E12's converter
+                            // E12 samples mono depth. Quest E13 reads a D2 view of each depth layer.
                             usage: if format == DEPTH_FORMAT { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::RENDER_ATTACHMENT },
                             view_formats: &[],
                         })
@@ -335,7 +344,7 @@ impl Core {
     /// window's size after the scaled 3D image, 1 sample; the gamma ramp runs last on the whole.
     pub(super) fn encode_enhanced(&mut self, scene: &Scene, camera: &Camera, out: FrameOut, how: EnhancedFrame) {
         let FrameOut { view: target, width, height, depth, aspect, .. } = out;
-        let split = self.gamma_begin(&out);
+        let split = self.gamma_begin(&out, scene);
         // ENHANCEMENT E37: FSR 3.1 replaces SMAA (and MSAA, the scale)
         let fsr_on = self.up.temporal_active;
         let smaa = self.enh_smaa(scene) && !fsr_on;
@@ -350,8 +359,14 @@ impl Core {
 
     /// The window-sized image a frame is composed in: the target itself at gamma 1, else the gamma pass's own image (the ramp
     /// runs from it into the target, [`Self::gamma_finish`]).
-    pub(super) fn gamma_begin(&mut self, out: &FrameOut) -> GammaSplit {
-        if self.modes.gamma == 1.0 {
+    fn gamma_begin(&mut self, out: &FrameOut, _scene: &Scene) -> GammaSplit {
+        // OpenXR images are attachment-only. Read the sun sample from the
+        // gamma pass's copyable image on a flat panel or the first eye.
+        #[cfg(feature = "quest")]
+        let probe = !out.can_copy && crate::quest_pose::lens_probe(self.eye.as_ref(), _scene.lens_probe).is_some();
+        #[cfg(not(feature = "quest"))]
+        let probe = false;
+        if self.modes.gamma == 1.0 && !probe {
             return GammaSplit { dest: out.view.clone(), dest_tex: out.tex.clone(), dest_copy: out.can_copy, pass: None };
         }
         let mut pass = match self.gamma_pass.take() {

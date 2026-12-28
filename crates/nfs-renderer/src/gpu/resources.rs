@@ -5,6 +5,23 @@ use crate::gfx;
 use super::kit;
 use super::*;
 
+// The round-part tessellator emits a separate grid per source triangle.
+// Reuse exact boundary vertices within a draw. Preserve the order of every
+// triangle and compare all attributes bitwise, including UV and normal seams.
+#[cfg(feature = "quest")]
+fn shared_indices(mesh: &MeshData) -> Option<Vec<u32>> {
+    let vertices = &mesh.vertices;
+    let mut first = std::collections::HashMap::with_capacity(vertices.len());
+    let mut remap = Vec::with_capacity(vertices.len());
+    for (i, v) in vertices.iter().enumerate() {
+        remap.push(*first.entry(bytemuck::bytes_of(v)).or_insert(i as u32));
+    }
+    if first.len() == vertices.len() {
+        return None;
+    }
+    mesh.indices.iter().map(|&i| remap.get(i as usize).copied()).collect()
+}
+
 /// MEM-FOOT: the most an emptied byte queue (the command list's payloads, the queued vertex / texture writes) keeps allocated for the
 /// next frame; a queue that grew past it once (a burst of uploads) gives the rest back instead of holding it for the whole run.
 const SPARE_QUEUE_BYTES: usize = 64 << 20;
@@ -47,11 +64,14 @@ impl Core {
             }
         }
         for c in cmds.drain(..) {
-            // PERF (picture identical): the mirror's and the environment faces' passes stay in the frame's open encoder, to be
-            // submitted with the frame; the vertex / texture writes are queued for that encoder too. Any other command may write
-            // through the queue (a `Queue::write_*` lands before the whole next submit) or change what the passes recorded so
-            // far bind: those passes are submitted first, so every command sees the order it always saw
-            if !matches!(c, Cmd::ReflFace(_) | Cmd::Offscreen(_) | Cmd::WriteMesh { .. } | Cmd::UpdateTextureLevel { .. }) {
+            // MirrorView and FakeSort only select state for subsequent draws. Keep the
+            // cockpit and mirror together until the early submit ahead of the main view.
+            // Real sampler changes and immediate queue writes still need the barrier.
+            if matches!(c, Cmd::Trilinear(on) if on == self.modes.trilinear) {
+                continue;
+            }
+            if !matches!(c, Cmd::ReflFace(_) | Cmd::Offscreen(_) | Cmd::WriteMesh { .. } | Cmd::UpdateTextureLevel { .. }
+                | Cmd::MirrorView(_) | Cmd::FakeSort(_)) {
                 self.submit_frame();
             }
             match c {
@@ -212,11 +232,21 @@ impl Core {
     pub(super) fn flush_mesh_writes(&mut self, encoder: &mut wgpu::CommandEncoder) {
         for w in &self.res.pending_writes {
             let size = wgpu::BufferSize::new(w.len as u64).expect("non-empty write");
-            let m = &self.res.meshes[w.mesh as usize];
+            let m = &mut self.res.meshes[w.mesh as usize];
             // PORT-DEVIATION D73: a write past the mesh's vertex range (a mesh whose buffers were not made, `add_unmade_mesh`) is
             // dropped; copied, it would be a validation error that loses the whole frame. The front lets no other through.
             if size.get() > m.vertex_len {
                 continue;
+            }
+            // Restore the original topology once, in the same encoder as the
+            // first vertex edit. Two identical vertices may have different damage.
+            #[cfg(feature = "quest")]
+            if let Some(indices) = m.original_indices.take() {
+                m.batch_indices = quest_batch::local_indices(&indices);
+                let bytes = bytemuck::cast_slice(&indices);
+                let size = wgpu::BufferSize::new(m.index_len).expect("shared indices");
+                self.belt.write_buffer(encoder, &m.index_buf, m.index_offset, size).copy_from_slice(bytes);
+                crate::prof::cpu_count("n belt copies", 1);
             }
             crate::prof::cpu_count("n belt copies", 1);
             self.belt.write_buffer(encoder, &m.vertex_buf, m.vertex_offset, size).copy_from_slice(&self.res.pending_bytes[w.start..w.start + w.len]);
@@ -306,11 +336,34 @@ impl Core {
 
     /// A static mesh into the arena, at slot `at` (the front's, see [`Self::add_mesh`]).
     pub fn upload_mesh(&mut self, mesh: &MeshData, at: MeshId) -> MeshId {
+        // Only large indexed surfaces merit the load-time scan. Dynamic
+        // buffers use a separate upload path and never share indices.
+        #[cfg(feature = "quest")]
+        if mesh.vertices.len() >= 128 && mesh.indices.len() >= 2 * mesh.vertices.len()
+            && crate::quest_active() && let Some(indices) = shared_indices(mesh)
+        {
+            let id = self.upload_arena(mesh, at, &indices);
+            let gpu = &mut self.res.meshes[id.0 as usize];
+            if gpu.arena {
+                gpu.original_indices = Some(mesh.indices.clone().into_boxed_slice());
+                gpu.batch_indices = quest_batch::local_indices(&indices);
+            }
+            return id;
+        }
+        let id = self.upload_arena(mesh, at, &mesh.indices);
+        #[cfg(feature = "quest")]
+        if crate::quest_active() && self.res.meshes[id.0 as usize].arena {
+            self.res.meshes[id.0 as usize].batch_indices = quest_batch::local_indices(&mesh.indices);
+        }
+        id
+    }
+
+    fn upload_arena(&mut self, mesh: &MeshData, at: MeshId, indices: &[u32]) -> MeshId {
         // a queued write below lands before the next submit: the passes recorded so far (which may draw a released mesh's
         // ranges this one reuses) go first
         self.submit_frame();
         let vbytes: &[u8] = bytemuck::cast_slice(&mesh.vertices);
-        let ibytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+        let ibytes: &[u8] = bytemuck::cast_slice(indices);
         let (vlen, ilen) = (vbytes.len() as u64, ibytes.len() as u64);
         // every range is rounded to 8 bytes (a mapped range starts on a multiple of 8, a slice on 4;
         // and an empty one still reserves 8, so it can be sliced), a vertex range to whole vertices
@@ -799,5 +852,33 @@ impl TexMaker<'_> {
         let view = texture.create_view(&Default::default());
         let sprite_bg = Some(gfx::tex_sampler_bg(device, "sprite tex bc7", sprite_layout, &view, sprite_sampler));
         GpuTexture { _texture: texture, view, sprite_bg, generated: None, size: (width, height), min_alpha: crate::solid::bc7_levels_min_alpha(levels), glyphs: false }
+    }
+}
+
+#[cfg(all(test, feature = "quest"))]
+mod shared_vertex_tests {
+    use super::*;
+
+    #[test]
+    fn reuse_only_identical_vertices_without_reordering_triangles() {
+        let base = Vertex { position: [1., 2., 3.], normal: [0., 1., 0.], uv: [0., 0.], color: [1.; 4] };
+        let mesh = MeshData {
+            vertices: vec![
+                base,
+                Vertex { uv: [1., 0.], ..base },
+                Vertex { normal: [0., -1., 0.], ..base },
+                base,
+                Vertex { color: [1., 1., 1., 0.], ..base },
+                Vertex { position: [1., 2., 3.001], ..base },
+            ],
+            indices: vec![3, 2, 1, 5, 4, 0],
+        };
+        let shared = shared_indices(&mesh).unwrap();
+        assert_eq!(shared, [0, 2, 1, 5, 4, 0]);
+        for (&a, &b) in mesh.indices.iter().zip(&shared) {
+            assert_eq!(bytemuck::bytes_of(&mesh.vertices[a as usize]), bytemuck::bytes_of(&mesh.vertices[b as usize]));
+        }
+        assert!(shared_indices(&MeshData { vertices: vec![base; 2], indices: vec![0, 1, 2] }).is_none());
+        assert!(shared_indices(&MeshData { vertices: vec![base], indices: vec![0; 3] }).is_none());
     }
 }

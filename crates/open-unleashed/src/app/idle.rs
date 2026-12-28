@@ -193,7 +193,7 @@ impl App {
         // the front end has no `SPECIALFX` level: no mip promotion, the fake-sort mode of level `None`
         let sharp = if self.scene.fe_screen { self.renderer.as_ref().map_or(0, |r| r.enhancements().level(nfs_renderer::E53)) } else { 0 };
         let target = (w, h, s.to_bits(), false, self.fakesort_mode(None), sharp);
-        let Scene { items: _, sprites, fe_screen: _, clear_color, sun_direction, ambient, mirror, headlight, headlight_decal, headlight_gain: _, beacon, fog, sky_fog, lens_probe: _, refl: _, shadows: _, spots: _, lamps: _, shafts: _, water: _, ao: _, eye: _, motion: _, rain: _, dof: _, haze: _, drops: _, contacts: _, sun_cars: _, cover: _, lbeam: _, near_sky: _ } = &self.scene;
+        let Scene { items: _, sprites, fe_screen: _, clear_color, sun_direction, ambient, mirror, mesh_scissor: _, headlight, headlight_decal, headlight_gain: _, beacon, fog, sky_fog, lens_probe: _, refl: _, shadows: _, spots: _, lamps: _, shafts: _, water: _, ao: _, eye: _, motion: _, rain: _, dof: _, haze: _, drops: _, contacts: _, sun_cars: _, cover: _, lbeam: _, near_sky: _ } = &self.scene;
         let plain = !mirror && headlight.is_none() && !headlight_decal && beacon.is_none();
         if plain
             && let Some(p) = &self.presented

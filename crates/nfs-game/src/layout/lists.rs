@@ -206,6 +206,35 @@ impl LayoutScreen {
             .is_some_and(|t| t.eq_ignore_ascii_case("INT"))
     }
 
+    /// Scroll the open drop-down, otherwise the list or scrollbar under the
+    /// pointer. Keep the cursor and the selected row unchanged.
+    pub fn scroll_at_cursor(&mut self, delta: i32) {
+        let index = self.any_open_combo().or_else(|| {
+            let (x, y) = self.cursor?;
+            self.combo_scroll_at(x, y).map(|(i, _)| i).or_else(|| self.hovered())
+        });
+        if let Some(i) = index {
+            self.scroll_visible_rows(i, delta);
+        }
+    }
+
+    fn scroll_visible_rows(&mut self, i: usize, delta: i32) {
+        if let Some((k, j)) = self.route(i) {
+            if let Some(group) = self.groups.get_mut(&k) {
+                group.scroll_visible_rows(j, delta);
+            }
+            return;
+        }
+        if self.open_combo != Some(i) && self.classes.get(i) != Some(&WidgetClass::ListBox) {
+            return;
+        }
+        if let Some((_, _, _, positions, first)) = self.combo_scroll_geom(i) {
+            // The original bar has one extra stop after the last full page.
+            let last = positions.saturating_sub(2);
+            self.scroll.insert(i, first.saturating_add_signed(delta as isize).min(last));
+        }
+    }
+
     /// Move a list's first drawn row. The original keeps that position in a scrollbar object of
     /// its own — `[this+0x1BC]`, whose slot 10 the row loop asks for at 0x4C66F8 — and the
     /// scrollbar widget `[this+0x1B8]` (0x4C5175) moves it. This port keeps the position itself

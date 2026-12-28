@@ -11,6 +11,7 @@ use crate::mixer::{AudioOutput, StreamSource, VoiceId};
 use nfs_formats::{bigf::BigfEntry, bytes::read_u32_be, schl::SchlStream};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 
 pub struct Music {
     pub voice: VoiceId,
@@ -68,7 +69,7 @@ fn viv_directory(file: &mut std::fs::File) -> anyhow::Result<Vec<BigfEntry>> {
 
 /// The entry directory of `<music_dir>/zzzymus.viv` and the file, still open.
 fn open_viv(music_dir: &Path) -> anyhow::Result<(std::fs::File, Vec<BigfEntry>)> {
-    let mut file = std::fs::File::open(music_dir.join(MUSIC_VIV))?;
+    let mut file = std::fs::File::open(nfs_formats::ci_file::resolve_file(music_dir, MUSIC_VIV))?;
     let entries = viv_directory(&mut file)?;
     Ok((file, entries))
 }
@@ -287,6 +288,9 @@ pub struct MusicPlayer {
     /// `game.spl[0]` — the music trim (52 shipped, 80 compiled in).
     trim: u32,
     current: Option<Music>,
+    // An open is part of state 2. Only the game thread can attach its voice.
+    opening: Option<Opening>,
+    background_open: bool,
     /// `MusicGlobals+0x10`, the one flag `I_MUSIC` 0x4AD790 reads (0x4AD830, its only reader in
     /// the image) to choose between off and a new song. Its writers, all of them:
     /// 0 at `MusicInit` (0x4ADFAE); **1 at the tail of every `MusicPlay`** that gets past the
@@ -370,6 +374,8 @@ impl MusicPlayer {
             level: settings.music_level,
             trim: nfs_formats::spl::GameSpl::load(sounds_dir).music(),
             current: None,
+            opening: None,
+            background_open: cfg!(target_os = "android"),
             advanced: false,
             pending: None,
             starting: None,
@@ -545,6 +551,7 @@ impl MusicPlayer {
                 }
                 self.fade_ms = 500;
             }
+            self.opening = None;
             self.starting = None;
             self.pos = pos;
             self.cur_set = true;
@@ -727,6 +734,32 @@ impl MusicPlayer {
     pub fn update(&mut self, out: &AudioOutput, draw: &mut dyn FnMut() -> u32) {
         // state 2 (0x4ADBB9…): the open stream waits for the mixer, then ramps to its level
         if self.starting.is_some() {
+            if let Some(opening) = &self.opening {
+                let ready = match opening.ready.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("music feeder exited during open")),
+                    Ok(result) => result,
+                };
+                let opening = self.opening.take().unwrap();
+                match ready {
+                    Ok(song) => self.current = Some(opening.attach(out, song, 0.0)),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "music stream failed");
+                        self.starting = None;
+                        self.advanced = false;
+                        return;
+                    }
+                }
+            }
+            // A bad or empty stream can finish before it ever fills the ring.
+            if self.current.as_ref().is_some_and(|m| {
+                m.src.finished.load(std::sync::atomic::Ordering::Acquire) && m.src.queued_frames() == 0
+            }) {
+                self.end_stream(out);
+                self.starting = None;
+                self.advanced = false;
+                return;
+            }
             let running = self.current.as_ref().is_some_and(|m| m.src.queued_frames() > 0 && out.is_playing(m.voice));
             let (left, ramp) = state2_step(self.starting, running);
             self.starting = left;
@@ -816,6 +849,7 @@ impl MusicPlayer {
             }
             self.fade_ms = 1000;
         }
+        self.opening = None;
         self.starting = None;
         // the draw is taken only on the way to a new song of a longer list (0x4AD87E)
         let draw = if !self.advanced && self.listed > 1 { draw() } else { 0 };
@@ -888,6 +922,7 @@ impl MusicPlayer {
             }
             self.fade_ms = ms as i32;
         }
+        self.opening = None;
         self.starting = None;
         self.pending = Some(None);
         self.cur_set = false;
@@ -903,11 +938,16 @@ impl MusicPlayer {
     pub fn reopen(&mut self, out: &AudioOutput, draw: &mut dyn FnMut() -> u32) -> bool {
         // the mixer already dropped the stream; this lets the feeder go
         self.end_stream(out);
-        self.play_next(out, draw)
+        let requested = self.play_next(out, draw);
+        if !requested {
+            self.starting = None;
+        }
+        requested
     }
 
     /// 0x567740 alone: the stream stops.
     fn end_stream(&mut self, out: &AudioOutput) {
+        self.opening = None;
         if let Some(m) = self.current.take() {
             out.stop(m.voice);
         }
@@ -920,48 +960,71 @@ impl MusicPlayer {
         // `+0xE8[+0xC]`, past `+8` for a mode-1 jingle (0x4AE7E7 / 0x4ADCDE / 0x4AD8C2)
         let Some(&idx) = self.slots.get(self.pos) else { return };
         let Some(name) = self.names.get(idx).cloned() else { return };
-        let vol = self.volume_for(&name);
         let target = self.level_byte_for(&name) as u8;
-        if let Some(m) = self.current.take() {
-            out.stop(m.voice);
-        }
+        self.end_stream(out);
         self.starting = None;
-        // the stream opens silent (0x567810(+0x70, 0), 0x4ADDE4) and state 2 ramps it up
-        match Music::play(out, &self.dir, idx, 0.0) {
-            Ok(m) => {
-                let (title, artist) = split_title(&m.title);
-                tracing::info!(title, artist, index = idx, volume = vol, "music");
-                self.current = Some(m);
-                self.starting = Some(target);
-            }
+        // Keep desktop's synchronous open contract. On Android the feeder
+        // also opens the archive and prepares the ring before the next poll.
+        tracing::debug!(index = idx, volume = self.volume_for(&name), "music requested");
+        let open = if self.background_open {
+            Opening::start(self.dir.clone(), idx).map(|opening| self.opening = Some(opening))
+        } else {
+            Music::play(out, &self.dir, idx, 0.0).map(|music| self.current = Some(music))
+        };
+        match open {
+            Ok(()) => self.starting = Some(target),
             Err(e) => tracing::warn!(index = idx, error = %e, "music stream failed"),
         }
     }
 }
 
-impl Music {
-    pub fn play(out: &AudioOutput, music_dir: &Path, index: usize, volume: f32) -> anyhow::Result<Self> {
-        let (mut file, entries) = open_viv(music_dir)?;
-        let entry = entries.get(index).ok_or_else(|| anyhow::anyhow!("song index {index} out of range"))?.clone();
-        // only this song's bytes, not the whole archive
+struct Song {
+    title: String,
+    src: Arc<StreamSource>,
+}
+
+struct Opening {
+    ready: mpsc::Receiver<anyhow::Result<Song>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Opening {
+    fn read(dir: &Path, index: usize) -> anyhow::Result<(Song, Vec<u8>, SchlStream)> {
+        let (mut file, entries) = open_viv(dir)?;
+        let entry = entries.into_iter().nth(index).ok_or_else(|| anyhow::anyhow!("song index {index} out of range"))?;
         let mut bytes = vec![0u8; entry.size as usize];
         file.seek(SeekFrom::Start(entry.offset as u64))?;
         file.read_exact(&mut bytes)?;
         let stream = SchlStream::parse(&bytes)?;
-        let (rate, channels) = (stream.header.sample_rate, stream.header.channels);
-        let src = StreamSource::new(rate, channels);
+        let src = StreamSource::new(stream.header.sample_rate, stream.header.channels);
         src.set_total_frames(stream.header.sample_count.unwrap_or(0) as u64);
-        let voice = out.play_stream(src.clone(), volume);
-        let title = entry.name.clone();
-        let feeder = src.clone();
-        let thread = std::thread::spawn(move || {
-            let stream = match SchlStream::parse(&bytes) {
-                Ok(s) => s,
-                Err(_) => return,
+        Ok((Song { title: entry.name, src }, bytes, stream))
+    }
+
+    fn start(dir: PathBuf, index: usize) -> anyhow::Result<Self> {
+        // Each request owns its own channel. A stop or a newer pick drops the
+        // receiver, so even a delayed read cannot start a stale voice.
+        let (tx, ready) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new().name("music-feed".into()).spawn(move || {
+            let start = std::time::Instant::now();
+            let (song, bytes, stream) = match Self::read(&dir, index) {
+                Ok(data) => data,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
             };
+            let feeder = song.src.clone();
+            let rate = feeder.rate;
+            let read_us = start.elapsed().as_micros() as u64;
+            if tx.send(Ok(song)).is_err() {
+                return;
+            }
+            drop(tx);
+            tracing::info!(index, read_us, bytes = bytes.len(), "music feeder ready");
             // nobody plays this stream any more: its `Music` was dropped (cancelled), or the mixer
             // let go of the voice and `Music` is gone too (only this handle is left)
-            let abandoned = |f: &std::sync::Arc<StreamSource>| f.is_cancelled() || std::sync::Arc::strong_count(f) == 1;
+            let abandoned = |f: &Arc<StreamSource>| f.is_cancelled() || Arc::strong_count(f) == 1;
             for block in stream.blocks(&bytes) {
                 if abandoned(&feeder) {
                     return;
@@ -982,8 +1045,27 @@ impl Music {
                 }
             }
             feeder.finished.store(true, std::sync::atomic::Ordering::Release);
-        });
-        Ok(Self { voice, title, src, _thread: thread })
+        })?;
+        Ok(Self { ready, thread })
+    }
+
+    fn attach(self, out: &AudioOutput, song: Song, volume: f32) -> Music {
+        let Song { title, src } = song;
+        let voice = out.play_stream(src.clone(), volume);
+        let (name, artist) = split_title(&title);
+        tracing::info!(title = name, artist, "music");
+        Music { voice, title, src, _thread: self.thread }
+    }
+
+    fn wait(self, out: &AudioOutput, volume: f32) -> anyhow::Result<Music> {
+        let song = self.ready.recv()??;
+        Ok(self.attach(out, song, volume))
+    }
+}
+
+impl Music {
+    pub fn play(out: &AudioOutput, music_dir: &Path, index: usize, volume: f32) -> anyhow::Result<Self> {
+        Opening::start(music_dir.to_path_buf(), index)?.wait(out, volume)
     }
 }
 
@@ -1007,6 +1089,8 @@ mod tests {
             level: 127,
             trim: 52,
             current: None,
+            opening: None,
+            background_open: false,
             advanced: false,
             pending: None,
             starting: None,
@@ -1203,7 +1287,7 @@ mod tests {
 
     #[test]
     fn jingles_are_louder_than_the_race_playlist() {
-        let p = MusicPlayer { dir: PathBuf::new(), names: Vec::new(), slots: Vec::new(), listed: 0, saved: Vec::new(), cur_set: false, pos: 0, shuffle: false, front_end: false, level: 127, trim: 52, current: None, advanced: false, pending: None, starting: None, fade_ms: 0, shuffle_on: false };
+        let p = MusicPlayer { dir: PathBuf::new(), names: Vec::new(), slots: Vec::new(), listed: 0, saved: Vec::new(), cur_set: false, pos: 0, shuffle: false, front_end: false, level: 127, trim: 52, current: None, opening: None, background_open: false, advanced: false, pending: None, starting: None, fade_ms: 0, shuffle_on: false };
         // the shipped game.spl[0] = 52: 52 · 127 >> 7 = 51 of 127 for a race track, the raw 127 for a jingle
         assert!((p.volume_for("game13-Activator-Morphadron") - 51.0 / 127.0).abs() < 1e-6);
         assert_eq!(p.volume_for("win04-Victory-Cypher"), 1.0);
@@ -1649,12 +1733,113 @@ mod feeder {
         dir
     }
 
+    #[test]
+    fn upper_case_disc_archive_is_read_without_renaming() {
+        let dir = scratch("uppercase");
+        std::fs::write(dir.join("ZZZYMUS.VIV"), viv(&[("game00", song(100, 4))])).unwrap();
+        assert_eq!(song_titles(&dir).unwrap(), ["game00"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
         let t = std::time::Instant::now();
         while !ok() {
             assert!(t.elapsed() < std::time::Duration::from_secs(5), "timed out: {what}");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn background_open_can_be_polled_and_cancelled_without_waiting_for_io() {
+        let out = AudioOutput::offline();
+        let mut m = tests::bare(vec![0], vec![0]);
+        let (tx, ready) = mpsc::sync_channel(1);
+        let (release, hold) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            hold.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(tx.send(Ok(Song { title: "old".into(), src: StreamSource::new(100, 1) })).is_err());
+        });
+        m.cur_set = true;
+        m.starting = Some(51);
+        m.opening = Some(Opening { ready, thread: std::thread::spawn(|| {}) });
+        m.update(&out, &mut || unreachable!());
+        assert!(m.current.is_none() && m.opening.is_some());
+        m.stop(&out);
+        assert!(m.opening.is_none() && m.starting.is_none());
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        m.update(&out, &mut || unreachable!());
+        assert!(m.current.is_none());
+    }
+
+    #[test]
+    fn natural_end_queues_the_next_song_without_waiting_for_the_reader() {
+        let dir = scratch("advance");
+        std::fs::write(dir.join(MUSIC_VIV), viv(&[("first", song(100, 1)), ("second", song(100, 40))])).unwrap();
+        let out = AudioOutput::offline();
+        let mut m = tests::bare(vec![0, 1], vec![]);
+        m.names = song_titles(&dir).unwrap();
+        m.dir = dir.clone();
+        m.background_open = true;
+        m.cur_set = true;
+        let first = Music::play(&out, &dir, 0, 0.0).unwrap();
+        wait_for("first song read", || first.src.finished.load(std::sync::atomic::Ordering::Acquire));
+        first.src.drain();
+        out.stop(first.voice);
+        m.current = Some(first);
+        m.update(&out, &mut || unreachable!());
+        assert_eq!(m.pos, 1);
+        assert!(m.current.is_none() && m.opening.is_some());
+        wait_for("second song attached", || {
+            m.update(&out, &mut || unreachable!());
+            m.now_playing() == Some("second") && m.starting.is_none()
+        });
+        m.stop(&out);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn background_switch_attaches_only_the_last_pick_and_recovers_from_a_bad_song() {
+        let dir = scratch("switch");
+        let archive = viv(&[("game00", song(100, 40)), ("game01", song(100, 40)), ("bad", vec![0; 20])]);
+        std::fs::write(dir.join(MUSIC_VIV), archive).unwrap();
+        let out = AudioOutput::offline();
+        let mut m = tests::bare(vec![0, 1, 2], vec![]);
+        m.names = song_titles(&dir).unwrap();
+        m.dir = dir.clone();
+        m.background_open = true;
+        m.request(&out, 0);
+        assert!(m.opening.is_some() && m.current.is_none());
+        m.request(&out, 1);
+        m.update(&out, &mut || unreachable!());
+        assert!(m.opening.is_some() && m.current.is_none());
+        m.set_level(&out, 79, &mut || unreachable!());
+        assert_eq!(m.starting, Some(m.level_byte_for("game01") as u8));
+        wait_for("latest track attached", || {
+            m.update(&out, &mut || unreachable!());
+            m.starting.is_none()
+        });
+        assert_eq!(m.now_playing(), Some("game01"));
+        let weak = Arc::downgrade(&m.current.as_ref().unwrap().src);
+        m.stop(&out);
+        wait_for("old stream released", || {
+            out.set_pan(VoiceId(u32::MAX), 0);
+            weak.upgrade().is_none()
+        });
+        m.request(&out, 2);
+        wait_for("invalid stream reported", || {
+            m.update(&out, &mut || unreachable!());
+            m.opening.is_none()
+        });
+        assert!(m.starting.is_none() && m.current.is_none());
+        m.request(&out, 0);
+        wait_for("next pick starts", || {
+            m.update(&out, &mut || unreachable!());
+            m.current.is_some()
+        });
+        assert_eq!(m.now_playing(), Some("game00"));
+        m.stop(&out);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1746,7 +1931,7 @@ mod real_data {
             return;
         };
         let dir = root.join("GameData/Music");
-        let data = std::fs::read(dir.join(MUSIC_VIV)).unwrap();
+        let data = std::fs::read(nfs_formats::ci_file::resolve_file(&dir, MUSIC_VIV)).unwrap();
         let full = nfs_formats::bigf::Bigf::parse(&data).unwrap();
         let (mut file, head) = open_viv(&dir).unwrap();
         assert_eq!(head, full.entries);

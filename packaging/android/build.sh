@@ -27,10 +27,12 @@ ROOT=$(pwd)
 INSTALL=0
 HAL_PATCH=1
 TEST_ID=0
+QUEST=0
 ABIS=arm64-v8a
 for a in "$@"; do
   case "$a" in
     --install) INSTALL=1 ;;
+    --quest) QUEST=1 ;;
     --test-id) TEST_ID=1 ;;
     --no-hal-patch) HAL_PATCH=0 ;;
     --abi=*) ABIS=$(echo "${a#--abi=}" | tr ',' ' ') ;;
@@ -53,6 +55,22 @@ if [ "$TEST_ID" = 1 ]; then
   APK_NAME=$APP_ID-importtest
   TITLE_OUT="$APP_TITLE import test"
 fi
+FEATURES=android
+EXTRA_JAVA=
+if [ "$QUEST" = 1 ]; then
+  [ "$ABIS" = arm64-v8a ] && [ "$TEST_ID" = 0 ] || { echo "Quest builds need arm64-v8a and a dedicated package"; exit 2; }
+  PKG=io.github.nfs5vr
+  APK_NAME=NFS5-VR
+  TITLE_OUT="NFS5 VR"
+  OUT="$ROOT/build/quest"
+  FEATURES=quest
+  EXTRA_JAVA="quest/java/*.java"
+fi
+case "$(uname -s)" in
+  Darwin) HOST_TAG=darwin-x86_64 ;;
+  Linux) HOST_TAG=linux-x86_64 ;;
+  *) echo "Unsupported build host"; exit 1 ;;
+esac
 LIB=open_unleashed_android
 for f in "$BT/aapt2" "$BT/zipalign" "$BT/apksigner" "$BT/d8" "$JAR" "$ANDROID_NDK_HOME/source.properties" "$JAVA_HOME/bin/javac"; do
   [ -e "$f" ] || { echo "missing: $f (packaging/android/README.md, toolchain)" >&2; exit 1; }
@@ -65,7 +83,12 @@ SDL_SRC=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/sdl3-src-$SDL_SRC_V
 [ -n "$SDL_SRC" ] || { cargo fetch -q; SDL_SRC=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/sdl3-src-$SDL_SRC_VER | head -1); }
 SDL_JAVA="$SDL_SRC/SDL/android-project/app/src/main/java"
 [ -f "$SDL_JAVA/org/libsdl/app/SDLActivity.java" ] || { echo "no SDL Java glue in $SDL_SRC" >&2; exit 1; }
-FREE_GB=$(df -g "$ROOT" | awk 'NR==2 {print $4}')
+# A transient Quest build can place Cargo's output on a different volume.
+build_fs=$ROOT
+if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+  build_fs=$CARGO_TARGET_DIR
+fi
+FREE_GB=$(df -Pk "$build_fs" | awk 'NR==2 {print int($4/1048576)}')
 [ "$FREE_GB" -ge 6 ] || { echo "only ${FREE_GB} GB free, the build wants 6" >&2; exit 1; }
 
 rm -rf "$OUT/apk" "$OUT/classes" "$OUT/dex" "$OUT/res" "$OUT/res.zip" "$OUT/assets"
@@ -75,7 +98,7 @@ mkdir -p "$OUT/classes" "$OUT/dex"
 # kept across command encoder resets (`wgpu-hal-framebuffers.patch`; README.md): a patched copy under build/android, given to this
 # build alone through `--config` (a config's patch wins over the manifest's; the desktop builds keep the vendored crate as it is,
 # and Cargo.lock is put back after the build). The copy is made again when the vendored crate changes.
-PATCH_ARGS=""
+PATCH_ARGS="--locked"
 if [ "$HAL_PATCH" = 1 ]; then
   HAL="$OUT/wgpu-hal-vendored"
   STAMP=$( (cd third_party/wgpu-hal && find . -type f -print0 | sort -z | xargs -0 shasum) | cat - packaging/android/wgpu-hal-framebuffers.patch | shasum | cut -c1-16)
@@ -102,7 +125,7 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
 # (cargo-ndk passes the NDK's linker; the example is the crate root as a cdylib, `crates/open-unleashed/Cargo.toml`; sdl3-sys puts
 # the libSDL3.so it built beside it)
 set +e
-eval cargo ndk $NDK_T -P 26 build --release -p open-unleashed --example "$LIB" --features android $PATCH_ARGS
+eval cargo ndk $NDK_T -P 26 build --release -p open-unleashed --example "$LIB" --features "$FEATURES" $PATCH_ARGS
 RC=$?
 set -e
 [ "$HAL_PATCH" = 1 ] && mv "$OUT/Cargo.lock.keep" Cargo.lock
@@ -114,13 +137,13 @@ for abi in $ABIS; do
   [ -f "$REL/libSDL3.so" ] || { echo "no $REL/libSDL3.so (sdl3-sys's shared build)" >&2; exit 1; }
   mkdir -p "$OUT/apk/lib/$abi"
   # debug info out; the symbol table stays for the backtraces in the log
-  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-debug -o "$OUT/apk/lib/$abi/lib$LIB.so" "$SO"
-  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-debug -o "$OUT/apk/lib/$abi/libSDL3.so" "$REL/libSDL3.so"
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-strip" --strip-debug -o "$OUT/apk/lib/$abi/lib$LIB.so" "$SO"
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-strip" --strip-debug -o "$OUT/apk/lib/$abi/libSDL3.so" "$REL/libSDL3.so"
   no_home_inside "$OUT/apk/lib/$abi/lib$LIB.so" "$OUT/apk/lib/$abi/libSDL3.so" || exit 1
 done
 
 echo "== activity (javac + d8: SDL's classes and ours)"
-"$JAVA_HOME/bin/javac" --release 8 -nowarn -Xlint:none -classpath "$JAR" -d "$OUT/classes" $(find "$SDL_JAVA/org/libsdl/app" -name '*.java') packaging/android/java/com/fussraider/openunleashed/UnleashedActivity.java
+"$JAVA_HOME/bin/javac" --release 8 -nowarn -Xlint:none -classpath "$JAR" -d "$OUT/classes" $(find "$SDL_JAVA/org/libsdl/app" -name '*.java') packaging/android/java/com/fussraider/openunleashed/UnleashedActivity.java $EXTRA_JAVA
 # (javac 21+ writes nameless MethodParameters entries for anonymous classes, which this d8 fails on: strip_method_params.py)
 (cd "$OUT/classes" && find . -name '*.class' -print0 | xargs -0 python3 "$ROOT/packaging/android/strip_method_params.py" \
   && find . -name '*.class' | sed 's|^\./||' | xargs "$BT/d8" --lib "$JAR" --min-api 26 --output "$OUT/dex")
@@ -132,18 +155,31 @@ DEBUGGABLE=true; [ -z "${NFS_ANDROID_KEYSTORE:-}" ] || DEBUGGABLE=false
 # the version code grows with every build (an install over an older one is always allowed)
 VERSION_CODE=$(( $(date +%s) / 60 - 29000000 ))
 sed "s/@TITLE@/$TITLE_OUT/g; s/@VERSION@/$VERSION/g; s/@VERSION_CODE@/$VERSION_CODE/g; s/@DEBUGGABLE@/$DEBUGGABLE/g; s/package=\"com.fussraider.openunleashed\"/package=\"$PKG\"/" packaging/android/AndroidManifest.xml > "$OUT/AndroidManifest.xml"
-# the Android TV launcher's banner (320x180, the leanback category in the manifest): the brand icon on black
-# the committed resources (packaging/android/res: the adaptive launcher icon) beside the generated banner
-mkdir -p "$OUT/res/drawable"
-cp -R packaging/android/res/. "$OUT/res/"
-sips -z 160 160 packaging/brand/icon-256.png --out "$OUT/res/icon160.png" >/dev/null
-sips -p 180 320 --padColor 000000 "$OUT/res/icon160.png" --out "$OUT/res/drawable/banner.png" >/dev/null 2>&1
-rm -f "$OUT/res/icon160.png"
+if [ "$QUEST" = 1 ]; then
+  python3 quest/manifest.py "$OUT/AndroidManifest.xml"
+  cp -R quest/res "$OUT/res"
+else
+  # Android TV uses the regular app icon on a 320x180 leanback banner.
+  mkdir -p "$OUT/res/drawable"
+  cp -R packaging/android/res/. "$OUT/res/"
+  if [ "$HOST_TAG" = linux-x86_64 ]; then
+    magick packaging/brand/icon-256.png -resize 160x160 -background black -gravity center -extent 320x180 "$OUT/res/drawable/banner.png"
+  else
+    sips -z 160 160 packaging/brand/icon-256.png --out "$OUT/res/icon160.png" >/dev/null
+    sips -p 180 320 --padColor 000000 "$OUT/res/icon160.png" --out "$OUT/res/drawable/banner.png" >/dev/null 2>&1
+    rm -f "$OUT/res/icon160.png"
+  fi
+fi
 "$BT/aapt2" compile --dir "$OUT/res" -o "$OUT/res.zip"
 # the port's own enhanced/ (layouts, the open font) as assets: unpacked at start (UnleashedActivity.unpackEnhanced), so a copy of the
 # data installed by the setup screen has them too
 rm -rf "$OUT/assets"; mkdir -p "$OUT/assets/licenses"
 stage_enhanced_layouts "$OUT/assets"
+if [ "$QUEST" = 1 ]; then
+  cp quest/LICENSE-updater.txt "$OUT/assets/"
+  sh quest/loader.sh "$OUT"
+  export NFS_QUEST_LICENSES=1
+fi
 stage_legal "$OUT/assets/licenses" aarch64-linux-android
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$JAR" --manifest "$OUT/AndroidManifest.xml" --min-sdk-version 26 --target-sdk-version 34 -A "$OUT/assets" "$OUT/res.zip"
 (cd "$OUT/apk" && zip -q -X "$OUT/unsigned.apk" classes.dex && zip -q -X -0 -r "$OUT/unsigned.apk" lib)
@@ -157,6 +193,12 @@ if [ -n "${NFS_ANDROID_KEYSTORE:-}" ]; then
   "$BT/apksigner" sign --ks "$NFS_ANDROID_KEYSTORE" --ks-pass "$PASS_ARG" --ks-key-alias "${NFS_ANDROID_KEY_ALIAS:-openunleashed}" \
     --out "$OUT/$APK_NAME.apk" "$OUT/aligned.apk"
   echo "signed with the release key"
+  if [ "$QUEST" = 1 ]; then
+    # Keep release assets and updater naming in sync.
+    RELEASE_APK="NFS5-VR-v$VERSION-arm64-v8a.apk"
+    cp "$OUT/$APK_NAME.apk" "$OUT/$RELEASE_APK"
+    (cd "$OUT" && sha256sum "$RELEASE_APK" > "$RELEASE_APK.sha256")
+  fi
 else
   KS="$OUT/debug.keystore"
   if [ ! -f "$KS" ]; then
@@ -169,7 +211,7 @@ rm -rf "$OUT/unsigned.apk" "$OUT/aligned.apk" "$OUT/classes" "$OUT/dex" "$OUT/ap
 ls -l "$OUT/$APK_NAME.apk"
 if [ "$INSTALL" = 1 ]; then
   adb install -r "$OUT/$APK_NAME.apk"
-  echo "installed $PKG (game data once: packaging/android/push_data.sh)"
+  echo "installed $PKG (game data once: NFS_ANDROID_PKG=$PKG packaging/android/push_data.sh)"
 else
-  echo "install: adb install -r $OUT/$APK_NAME.apk   (then packaging/android/push_data.sh once)"
+  echo "install: adb install -r $OUT/$APK_NAME.apk   (then NFS_ANDROID_PKG=$PKG packaging/android/push_data.sh once)"
 fi

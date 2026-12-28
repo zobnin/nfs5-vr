@@ -20,6 +20,8 @@
 //! the player's slot): the `Debug` digests print `cabrio_down: None, passenger: None` (a master-written `.rpl` has no slot
 //! fields); with those two printed fields stripped every old digest came out again, and every written byte (`.prpl` round
 //! trip, the network file, its `.rpl`) is unchanged.
+//! The optional driver aids (section 7) add `aids: None` to Debug output for legacy files.
+//! Removing that field reproduces all previous digests. The stored byte hashes are unchanged.
 use nfs_game::replay::{self, CarRecord, NetSeat, NetSetup, NetTraffic, ReplayFile, ReplaySetup};
 
 /// FNV-1a 64 — a stable digest with no dependency.
@@ -47,9 +49,9 @@ fn prefix_digest(d: &[u8]) -> u64 {
 const TRACKS: [&str; 3] = ["alps", "coastal", "monaco1"];
 
 /// `(parse, every prefix)` digests of the master-written `.prpl`s.
-const PRPL: [(u64, u64); 3] = [(0x5997_a805_e6fb_bea8, 0x4aac_fd48_1e88_526f), (0xa626_824d_baf7_9402, 0x3319_ca90_e6a4_7815), (0xeebc_ba40_a085_206c, 0xeee6_590a_b54b_721f)];
+const PRPL: [(u64, u64); 3] = [(0x674c_56bb_b8e2_587d, 0x847f_ea8f_c112_e0ba), (0xbdff_08e9_bfbf_dc83, 0xa715_2412_79d2_7695), (0xf560_8b6c_9185_8fd1, 0x9511_8b81_bb46_eb2d)];
 /// `parse_original_rpl` digest of the master-written `.rpl`s, and of the prefixes around the snapshot.
-const RPL: [(u64, u64); 3] = [(0x2be0_e086_43a3_23ae, 0xd1bb_fb26_ebba_8ffe), (0x4b23_c013_c9f6_1aa6, 0x7d42_b833_e3a9_fc5e), (0x8005_82ab_d914_d4a8, 0x8bb0_ddab_6108_6c8f)];
+const RPL: [(u64, u64); 3] = [(0xfc3c_7a43_4506_052d, 0xb09a_7943_eb2e_b415), (0x2adf_0dde_1083_83a5, 0x17ad_ff7a_9cc0_6c57), (0xc0f5_cb66_b35f_d983, 0x7f9f_f88f_00f9_0bad)];
 
 #[test]
 fn master_written_port_replays_parse_and_reserialise_to_the_same_bytes() {
@@ -150,7 +152,7 @@ fn net_file() -> ReplayFile {
 /// A network race's file with every optional section (`NetSetup` with seats / traffic / camera0 /
 /// own words / fe.txt, the launch block, the car records, the mission): the bytes master wrote and
 /// what the reader makes of every prefix.
-const NET: (u64, u64, u64, u64) = (0x4892_63f3_7273_cb45, 0x7c24_48da_184d_7869, 0x936e_708d_316a_5f17, 0x9664_21d7_d00c_1a8c);
+const NET: (u64, u64, u64, u64) = (0x4892_63f3_7273_cb45, 0x1f2c_5ce5_e559_b110, 0x936e_708d_316a_5f17, 0x7b7b_a28a_e3ee_e399);
 
 #[test]
 fn a_network_replay_reads_back_as_master_wrote_it() {

@@ -537,7 +537,7 @@ mod catalogue_order_tests {
     #[test]
     fn the_exchange_sort_matches_the_original_instruction_for_instruction() {
         let Ok(paths) = GamePaths::locate() else { return };
-        let Ok(bytes) = std::fs::read(paths.fe_data().join("Data").join("nfs5.car")) else { return };
+        let Ok(bytes) = std::fs::read(paths.fe_table("nfs5.car")) else { return };
         let Ok(catalog) = nfs_formats::fedata::parse_car_catalog(&bytes) else { return };
         let mut cars: Vec<_> = catalog.into_iter().filter(|c| c.kind == 0).collect();
         era_class_year_sort(&mut cars, era_class_year_key);
@@ -662,7 +662,7 @@ mod dealer_flag_tests {
     #[test]
     fn quickrace_catalogue_against_the_shipped_file() {
         let Ok(paths) = GamePaths::locate() else { return };
-        let Ok(bytes) = std::fs::read(paths.fe_data().join("Data").join("nfs5.car")) else { return };
+        let Ok(bytes) = std::fs::read(paths.fe_table("nfs5.car")) else { return };
         let Ok(catalog) = nfs_formats::fedata::parse_car_catalog(&bytes) else { return };
         let dir = paths.car_model_dir();
         let cars = generic_car_list(&catalog, 0, &dir);
@@ -684,7 +684,7 @@ mod dealer_flag_tests {
     #[test]
     fn a_car_without_its_model_is_not_listed() {
         let Ok(paths) = GamePaths::locate() else { return };
-        let Ok(bytes) = std::fs::read(paths.fe_data().join("Data").join("nfs5.car")) else { return };
+        let Ok(bytes) = std::fs::read(paths.fe_table("nfs5.car")) else { return };
         let Ok(catalog) = nfs_formats::fedata::parse_car_catalog(&bytes) else { return };
         let dir = std::env::temp_dir().join(format!("ou-d68-models-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

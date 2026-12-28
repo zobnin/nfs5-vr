@@ -53,7 +53,7 @@ pub(crate) fn load(paths: &GamePaths, path: &str, out: Option<&str>) -> nfs_game
     };
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| fail(format!("package unreadable: {e}")));
     let pkg = nfs_game::resim::Package::from_json(&text).unwrap_or_else(|e| fail(format!("package: {e}")));
-    let catalog = std::fs::read(paths.fe_data().join("Data").join("nfs5.car"))
+    let catalog = std::fs::read(paths.fe_table("nfs5.car"))
         .ok()
         .and_then(|d| nfs_formats::fedata::parse_car_catalog(&d).ok())
         .unwrap_or_else(|| fail("this install has no car catalogue (nfs5.car)".into()));

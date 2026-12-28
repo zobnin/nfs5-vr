@@ -153,6 +153,12 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
+    /// Temporary loss of XR focus is independent of the race pause menu and
+    /// Android's device lifecycle. Resume at the same sample without reopening the stream.
+    pub fn set_focus_paused(&self, paused: bool) {
+        self.tx.focus_paused.store(paused, Ordering::Relaxed);
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         if let Ok(path) = std::env::var("NFS_AUDIO_DUMP") {
             DUMP.get_or_init(|| Mutex::new(std::fs::File::create(&path).expect("NFS_AUDIO_DUMP")));
@@ -214,6 +220,8 @@ impl AudioOutput {
         let r = if paused { s.pause() } else { s.play() };
         if let Err(e) = r {
             tracing::warn!(error = %e, paused, "audio stream pause / play");
+        } else {
+            tracing::info!(paused, "audio device state");
         }
     }
 
@@ -286,13 +294,15 @@ impl AudioOutput {
             return false;
         }
         let reopen = st.cfg_quality.is_some();
-        st.cfg_quality = Some(audio_quality);
         // a new mix rate (or a reopen) drops the reverb (its delay lines are sized in frames of
         // the mix rate) and the next send makes a fresh one — made here, off the callback, and
         // handed over
         let reverb = (reopen || st.cfg_rate != Some(rate)).then(|| Box::new(ReverbTail::new(rate)));
+        if !self.tx.push(&mut st, Cmd::Quality { budget, rate, interp, sleep, reverb, reopen }, None) {
+            return false;
+        }
         st.cfg_rate = Some(rate);
-        self.tx.push(&mut st, Cmd::Quality { budget, rate, interp, sleep, reverb, reopen }, None);
+        st.cfg_quality = Some(audio_quality);
         reopen
     }
 

@@ -9,7 +9,7 @@ left out.
 `--dxc` (the Windows archive): the DirectX Shader Compiler's dxcompiler.dll + dxil.dll ship beside the exe, so
 their licence files (LICENSE-*.txt of the release) are appended as one more entry.
 """
-import json, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys
 
 LICENCE_PREFIXES = ("license", "licence", "copying", "notice", "unlicense", "copyright")
 
@@ -28,6 +28,8 @@ def main():
         sys.exit(__doc__)
     out = pathlib.Path(args[0])
     cmd = ["cargo", "metadata", "--format-version", "1", "--locked"]
+    if os.environ.get("NFS_QUEST_LICENSES") == "1":
+        cmd += ["--features", "open-unleashed/quest"]
     if "--target" in args:
         cmd += ["--filter-platform", args[args.index("--target") + 1]]
     meta = json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout)

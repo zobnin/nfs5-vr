@@ -40,6 +40,10 @@ impl<'a> Fullscreen<'a> {
     }
 
     pub fn build(self, device: &wgpu::Device, targets: &[Option<wgpu::ColorTargetState>]) -> wgpu::RenderPipeline {
+        self.build_for_views(device, targets, None)
+    }
+
+    pub fn build_for_views(self, device: &wgpu::Device, targets: &[Option<wgpu::ColorTargetState>], multiview_mask: Option<std::num::NonZeroU32>) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.label),
             layout: Some(self.layout),
@@ -53,7 +57,7 @@ impl<'a> Fullscreen<'a> {
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState { count: self.samples, mask: !0, alpha_to_coverage_enabled: false },
-            multiview_mask: None,
+            multiview_mask,
             cache: crate::shader_cache::pipeline_cache(device).as_ref(),
         })
     }

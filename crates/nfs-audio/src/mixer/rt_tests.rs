@@ -354,6 +354,39 @@ fn the_queue_mixes_what_the_direct_calls_mix() {
 }
 
 #[test]
+fn losing_focus_silences_output_without_advancing_or_blocking_commands() {
+    let (tx, core) = Tx::new(44100, false);
+    let mut core = core.unwrap();
+    let out = AudioOutput { _stream: None, tx, rate: 44100 };
+    let clip = clips()[0].clone();
+    let id = out.play_word(clip.clone(), 1.0, 4096, 0x40, 0x4000, true);
+    let mut buf = [0.0; 512];
+    core.drain();
+    core.fill(&mut buf, 2, 44100.0);
+    core.publish();
+    let pos = out.progress(id).unwrap();
+    out.set_focus_paused(true);
+    let other = out.play_word(clip, 1.0, 4096, 0x40, 0x4000, true);
+    for _ in 0..8 {
+        buf.fill(1.0);
+        core.drain();
+        core.fill(&mut buf, 2, 44100.0);
+        core.publish();
+        assert_eq!(buf, [0.0; 512]);
+        assert_eq!(out.progress(id), Some(pos));
+    }
+    out.stop(other);
+    core.drain();
+    core.publish();
+    assert!(!out.is_playing(other));
+    out.set_focus_paused(false);
+    core.fill(&mut buf, 2, 44100.0);
+    core.publish();
+    assert!(buf.iter().any(|&s| s != 0.0));
+    assert_ne!(out.progress(id), Some(pos));
+}
+
+#[test]
 fn a_status_call_sees_the_calls_the_callback_has_not_yet_applied() {
     let (tx, core) = Tx::new(44100, false);
     let mut core = core.unwrap();

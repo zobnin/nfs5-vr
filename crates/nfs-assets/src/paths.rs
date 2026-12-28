@@ -46,6 +46,10 @@ impl GamePaths {
     pub fn fe_data(&self) -> PathBuf {
         self.root.join("FEData")
     }
+    /// Original installations and ISO extracts differ in table name case.
+    pub fn fe_table(&self, name: &str) -> PathBuf {
+        nfs_formats::ci_file::resolve_file(&self.fe_data().join("Data"), name)
+    }
     pub fn track_dir(&self) -> PathBuf {
         self.game_data().join("Track")
     }
@@ -116,6 +120,18 @@ impl GamePaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogue_uses_the_installed_spelling() {
+        let root = std::env::temp_dir().join(format!("nfs-table-{}", std::process::id()));
+        let paths = GamePaths { root };
+        let dir = paths.fe_data().join("Data");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("NFS5.CAR"), b"cars").unwrap();
+        assert_eq!(std::fs::read(paths.fe_table("nfs5.car")).unwrap(), b"cars");
+        assert_eq!(paths.fe_table("missing.trk"), dir.join("missing.trk"));
+        std::fs::remove_dir_all(&paths.root).unwrap();
+    }
 
     /// This install's `game_info/regs/reg.reg` holds `"Language"="English"` under the game's key.
     #[test]

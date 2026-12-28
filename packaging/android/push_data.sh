@@ -17,7 +17,7 @@
 # $NFS_HD_PACK. Nothing goes into the repository.
 set -eu
 cd "$(dirname "$0")/../.."
-PKG=com.fussraider.openunleashed
+PKG=${NFS_ANDROID_PKG:-com.fussraider.openunleashed}
 SRC="${NFS5_GAME_PATH:-$HOME/Games/NFS-Porsche-Unleashed/game_info/data}"
 HD="${NFS_HD_PACK:-}"
 DEST=/sdcard/Android/data/$PKG/files
@@ -51,7 +51,12 @@ if [ "$INTERNAL" = 1 ]; then
 fi
 
 # bytes of every file under a folder of the computer / of the phone
-host_bytes() { find "$1" -type f -print0 2>/dev/null | xargs -0 stat -f %z 2>/dev/null | awk '{s += $1} END {print s + 0}'; }
+host_bytes() {
+  case $(uname -s) in
+    Linux) find "$1" -type f -printf '%s\n' ;;
+    *) find "$1" -type f -exec stat -f %z {} + ;;
+  esac | awk '{s += $1} END {print s + 0}'
+}
 phone_bytes() { adb shell "find '$1' -type f -exec stat -c %s {} + 2>/dev/null" | tr -d '\r' | awk '{s += $1} END {print s + 0}'; }
 
 # push one folder (or file) to <dest dir>/<its name> when the totals differ
@@ -93,4 +98,5 @@ if [ "$WANT_HD" = 1 ]; then
   echo "HD pack -> $DEST/hd_textures"
   for d in "$HD"/*; do sync_item "$d" "$DEST/hd_textures"; done
 fi
-adb shell "du -sh $DEST/game $DEST/hd_textures 2>/dev/null"
+adb shell "du -sh $DEST/game"
+if [ "$WANT_HD" = 1 ]; then adb shell "du -sh $DEST/hd_textures"; fi

@@ -151,6 +151,9 @@ impl App {
                 *p = nfs_formats::bytes::read_f32(c, 0);
             }
         }
+        if nfs_renderer::quest_active() {
+            tracing::info!(enabled, "Quest lens flare");
+        }
         self.ambient.lens = LensState { enabled, positions, ..Default::default() };
     }
 
@@ -169,7 +172,11 @@ impl App {
             } else {
                 l.test_asked = None;
                 if l.mode == LensMode::Active {
+                    let was_visible = l.matches > 0;
                     l.apply_test(&read.pixels);
+                    if nfs_renderer::quest_active() && !was_visible && l.matches > 0 {
+                        tracing::info!(matches = l.matches, "Quest lens flare visible");
+                    }
                     tracing::debug!(matches = l.matches, mode = ?l.mode, "lens flare: test");
                 }
             }
@@ -200,7 +207,16 @@ impl App {
         // the point, not the pixel: the target's size is the renderer's to apply (a still's image is
         // not the window's surface). *(Until 2026-10-02 the pixel was taken against the window here,
         // so on a Retina window a still's probe read the wrong place and the test failed.)*
-        let mut probe = nfs_renderer::LensProbe { x: pt.px, y: pt.py, reference: false, test: false };
+        let [x, y] = [pt.px, pt.py];
+        #[cfg(feature = "quest")]
+        // Flat panels use the game camera's original 640 x 480 coordinates.
+        let [x, y] = if nfs_renderer::quest_active() && !self.quest_flat_panel() {
+            if !sun_on_screen || !readback { return; }
+            let Some(disc) = super::effects::sky_disc(&cam, pt.rel) else { return };
+            let Some(point) = r.quest_sun_point(disc.w_axis.truncate()) else { return };
+            point
+        } else { [x, y] };
+        let mut probe = nfs_renderer::LensProbe { x, y, reference: false, test: false };
         let now = Instant::now();
         // 0x460290: the block right after the sun is drawn, once
         if self.ambient.lens.mode == LensMode::Waiting && sun_on_screen && !self.ambient.lens.reference_asked.is_some_and(|t| now.duration_since(t) < ASK_LAPSES) {

@@ -314,6 +314,12 @@ impl App {
         self.smackables.snapshot_prev();
         let steer4 = |v: &nfs_physics::vehicle::Vehicle| [v.wheels[0].steer, v.wheels[1].steer, v.steer_smoothed[0], v.steer_smoothed[1]];
         self.road.player_steer_prev = self.vehicle.as_ref().map(steer4);
+        if nfs_renderer::quest_active() {
+            let spin = |v: &nfs_physics::vehicle::Vehicle| std::array::from_fn(|k| v.wheels[k].rotation);
+            self.road.player_spin_prev = self.vehicle.as_ref().map(spin);
+            self.road.opp_spin_prev.clear();
+            self.road.opp_spin_prev.extend(self.road.opponents.iter().map(|o| spin(&o.vehicle)));
+        }
         // (the previous-pose lists keep their buffers: cleared and refilled in the same order)
         self.road.opp_steer_prev.clear();
         self.road.opp_steer_prev.extend(self.road.opponents.iter().map(|o| steer4(&o.vehicle)));
@@ -503,6 +509,16 @@ impl App {
             }));
             // the ground contact is the 32 Hz `Police::ground`; without a world the slice's height
             pol.integrate_tick(t, 1.0 / 64.0, self.world.is_some(), Some(self.tick));
+            if nfs_renderer::quest_active() {
+                self.road.police_spin.resize(pol.cars.len(), 0.0);
+                for (angle, c) in self.road.police_spin.iter_mut().zip(&pol.cars) {
+                    *angle = if c.active {
+                        *angle + c.speed / TICKS_PER_SEC_F32 / super::car_draw::POLICE_WHEEL_RADIUS
+                    } else {
+                        0.0
+                    };
+                }
+            }
         }
         // traffic is integrated at 64 Hz from the velocity the AI wrote on the last 32 Hz tick
         if let (Some(tr), Some(t)) = (self.road.traffic.as_mut(), self.slices.as_ref()) {
@@ -819,6 +835,8 @@ impl App {
         };
         // replay.md §4: the hook sits inside the 32 Hz input step, before the car reads the
         // packet, so recording and playback are in phase with the simulation by construction
+        let (steer, gas, brake) = self.input.ramps();
+        let ramp = nfs_game::replay::Ramp { steer, gas, brake };
         let controls = match self.replay.stream.as_mut() {
             // **An input-exchange race records every human car** (`0x4143F0` per car, `car+0x524` =
             // the race index): the raw sample each car reads, into its own lane, in race-index
@@ -828,12 +846,13 @@ impl App {
                 if let Some(x) = exchange_in.as_ref()
                     && matches!(r.mode, nfs_game::replay::Mode::Recording | nfs_game::replay::Mode::Full)
                 {
-                    let (steer, gas, brake) = self.input.ramps();
+                    // The live four-byte exchange carries no axis flags. Every peer and
+                    // the server use ramped steering, so record that same mode for each lane.
                     for h in exch_order {
                         let (idx, raw, ramp) = match *h {
-                            HumanCar::Local => (x.local_index, x.local_raw, nfs_game::replay::Ramp { steer, gas, brake }),
+                            HumanCar::Local => (x.local_index, x.local_raw, nfs_game::replay::Ramp { steer: true, ..ramp }),
                             HumanCar::Seat(k) => match x.seats.iter().position(|e| e.0 == k) {
-                                Some(j) => (x.seats[j].1, x.seat_raw[j], nfs_game::replay::Ramp::default()),
+                                Some(j) => (x.seats[j].1, x.seat_raw[j], nfs_game::replay::Ramp { steer: true, ..Default::default() }),
                                 None => continue,
                             },
                         };
@@ -844,16 +863,17 @@ impl App {
             }
             // `.RAMPS` / `.RAMPG` / `.RAMPB` are `kind != 1` of the `C1_RIGHT`, `C1_GAS` and
             // `C1_BRAKE` bindings (0x51CF54…0x51CFFC) — set for keys, clear for an axis
-            Some(r) => r.step(
-                controls,
-                self.input.held(Action::Horn),
-                {
-                    let (steer, gas, brake) = self.input.ramps();
-                    nfs_game::replay::Ramp { steer, gas, brake }
-                },
-                self.tick,
-            ),
+            Some(r) => r.step(controls, self.input.held(Action::Horn), ramp, self.tick),
             None => controls,
+        };
+        // .RAMPS travels with the sample, including in a replay made with another controller.
+        // Resimulation reads the same raw packets as a live exchange.
+        let playback = self.replay.stream.as_ref().filter(|r| {
+            self.resim.is_none() && matches!(r.mode, nfs_game::replay::Mode::Playing | nfs_game::replay::Mode::Exhausted)
+        });
+        v.direct_steering = match exchange_in {
+            Some(x) => playback.is_some_and(|r| !r.player_ramp(x.local_index as usize).steer),
+            None => !playback.map_or(ramp, |r| r.ramp).steer,
         };
         // TEST GLUE: `NFS_PA_INPUT`, the scripted packet of the trace against the original (`pa_trace.rs`)
         let controls = super::glue::pa_trace::input(self.tick, controls);
@@ -869,8 +889,9 @@ impl App {
         // **local** pad's command) in all three of its arms — so the local player's lamp keys switch the
         // remote cars' lamps as well, whatever they are doing (the arms differ only above 0x499336)
         if let Some(x) = exchange_in.as_ref() {
-            for &(oi, _, c) in &x.seats {
+            for &(oi, index, c) in &x.seats {
                 if let Some(o) = self.road.opponents.get_mut(oi) {
+                    o.vehicle.direct_steering = playback.is_some_and(|r| !r.player_ramp(index as usize).steer);
                     o.lamp_bits = lamp_command(o.lamp_bits, c.command);
                 }
             }
@@ -3456,6 +3477,10 @@ pub(crate) struct RoadCars {
     pub(crate) traffic_specs: Option<CarSpecs>,
     /// wheel roll angle per traffic car (radians), integrated from the distance driven
     pub(crate) traffic_spin: Vec<f32>,
+    /// Drawing only. Previous racer wheel angles (turns) and the integrated police angle (radians).
+    pub(crate) player_spin_prev: Option<[f32; 4]>,
+    pub(crate) opp_spin_prev: Vec<[f32; 4]>,
+    pub(crate) police_spin: Vec<f32>,
     /// each car's LOD class and translation channels (`R3DCar+0x2C0`, `+0x6D0`), which the
     /// original keeps on the car's own `R3DCar` — here beside the models the cars of a type share
     pub(crate) opponent_lods: Vec<nfs_game::world::CarLodState>,

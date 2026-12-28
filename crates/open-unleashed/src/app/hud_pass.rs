@@ -28,6 +28,14 @@ impl App {
         let wrong_way = self.wrong_way_step();
         let leader = self.leader_picture();
         let finish_close = self.hud.is_some() && self.vehicle.is_some() && self.hud_elements(hud_aspect, wrong_way, leader, &mut hud_hover);
+        #[cfg(feature = "quest")]
+        if !self.quest_in_car() && self.vehicle.is_some() && !self.paused && !self.quest_replay_panel()
+            && let Some(h) = &self.hud && let Some(fps) = self.quest_fps_label()
+        {
+            let (left, _, right, bottom) = Hud::edges();
+            let x = (left + right - h.text_width(&fps, 19.0)) * 0.5;
+            h.text(&mut self.scene.sprites, hud_aspect, &fps, (x, bottom - 32.), 19., [0.40, 0.91, 0.78, 1.]);
+        }
         self.hud_cone_count();
         // the page that finished shrinking this frame makes way for the next (state 0)
         if finish_close {
@@ -85,6 +93,21 @@ impl App {
             h.display.set(Hud::display_colour(self.choice_index(choice::DISPLAY_DISP_COLS).map_or(0, |(i, _)| i)));
             // the trays' box: `HudKeys::boxes`, TRANSLUCENCY's at the session's start, F8 flips it
             h.boxes.set(self.hud_state.hud_keys.boxes);
+        }
+        #[cfg(feature = "quest")]
+        if self.quest_in_car() {
+            let (penalty, alert) = self.time_penalty_step();
+            let clock = self.hud_clock();
+            if !self.hud_hidden && !self.photo.hides_hud() && self.results.is_none() {
+                let first = self.scene.sprites.len();
+                self.hud_track_map(hud_aspect, clock, true, &SCREEN_LAYOUTS[0]);
+                let map = self.scene.sprites.split_off(first);
+                let panel = self.quest_dashboard(map, self.hud_text(self.hud_mph()), penalty, alert, wrong_way);
+                self.quest_upload_dashboard(panel);
+            }
+            // Interactive screens must remain usable even without the racing trays.
+            self.hud_replay_bar(hud_aspect, clock);
+            return self.hud_result_pages(hud_aspect, hud_hover);
         }
         let opp_list = self.opponent_rows();
         // `REPLAY != 0` (0x418540…0x418547): 2 through a playback's exhausted frames too
@@ -398,6 +421,15 @@ impl App {
         (live, clock, tray4, time_slide)
     }
 
+    pub(crate) fn damage_readings(&self, v: &nfs_physics::vehicle::Vehicle) -> [i32; 4] {
+        [
+            v.engine_wear(&self.specs) as i32,
+            v.steering_damage() as i32,
+            v.body_damage() as i32,
+            v.suspension_wear(&self.specs) as i32,
+        ]
+    }
+
     /// `HGraphicDamage` / `HTextDamage` by `Display.Damage`.
     fn hud_damage(&mut self, hud_aspect: f32, tray4: TraySlide, live: bool) {
         let (Some(h), Some(v)) = (&self.hud, &self.vehicle) else { return };
@@ -422,12 +454,7 @@ impl App {
             let over = self.mission.as_ref().is_some_and(|ms| nfs_game::skill::damage_over_limit(&ms.mission, &v.damage));
             let strings = &self.fe.strings;
             let fe = move |id: u32| strings.hud(id).unwrap_or_default();
-            let values = [
-                v.engine_wear(&self.specs) as i32,
-                v.steering_damage() as i32,
-                v.body_damage() as i32,
-                v.suspension_wear(&self.specs) as i32,
-            ];
+            let values = self.damage_readings(v);
             let out = &mut self.scene.sprites;
             let n0 = out.len();
             h.text_damage_sprites(out, hud_aspect, values, [fe(13), fe(14), fe(15), fe(16), fe(12)], mode == 3, over);
@@ -495,6 +522,9 @@ impl App {
 
     /// **`HReplay`**, the playback's bar.
     fn hud_replay_bar(&mut self, hud_aspect: f32, clock: u64) {
+        if self.replay_save.up && self.quest_replay_panel() {
+            return;
+        }
         let Some(h) = &self.hud else { return };
         // `HReplay` is up for as long as the stream is playing (`hud.md` §5.2): its draw tests
         // `REPLAY == 2` (0x42D1E1…0x42D1EC), which holds until the race loop is left — the
@@ -567,7 +597,8 @@ impl App {
             let drawn = (live || st == 2) && (self.hud_state.hud_keys.map != 0 || matches!(st, 1 | 2));
             TraySlide { state: if drawn { st } else { 0 }, t: clock.saturating_sub(stamp).min(1 << 20) as i32 }
         };
-        if !in_replay && map_slide.state != 0 {
+        let dashboard = self.quest_in_car();
+        if !in_replay && (dashboard || map_slide.state != 0) {
             let slide = map_slide;
             // 0x432F92: the current lap is `min(car+0xB20 + 1, NUM_LAPS)` — the laps already
             // timed, plus one — and 0x432EA3 suppresses the whole counter on a linear track.
@@ -622,6 +653,11 @@ impl App {
             let k = if map_mode == 3 { 1.0 } else if zoom == 600.0 { 60.0 } else { 20.0 };
             let map = &mut self.scene.sprites;
             let n0 = map.len();
+            if dashboard {
+                // The radar's native coordinates are (0, 358). The panel supplies its own lap counter.
+                h.map_sprites(map, hud_aspect, (0.0, 358.0), MapView { blips: &others, k, lap: None, sliding: false });
+                return;
+            }
             h.map_sprites(map, hud_aspect, layout.track_map, MapView { blips: &others, k, lap, sliding: matches!(slide.state, 1 | 2) });
             let (mpx, mpy) = layout.track_map;
             Hud::slide(map, n0, hud_aspect, (mpx, mpy, MAP_PX as f32, MAP_PX as f32), slide);
@@ -680,7 +716,14 @@ impl App {
                 (false, false) => (vec![fe(hud_str::COL_NAME), fe(hud_str::COL_CAR), fe(hud_str::COL_TIME)], &[30.0, 90.0, 140.0, 80.0]),
             };
             let ordinals: Vec<String> = (18116..18124).map(fe).collect();
-            let (esc, space) = (fe(hud_str::HINT_ESC), fe(hud_str::HINT_SPACE));
+            let (esc, space) = if nfs_renderer::quest_active() {
+                let (exit, next) = if nfs_game::photo::is_russian(&self.fe.strings) {
+                    ("Меню - выход", "Далее")
+                } else { ("Menu - Exit", "Continue") };
+                (exit.to_string(), next.to_string())
+            } else {
+                (fe(hud_str::HINT_ESC), fe(hud_str::HINT_SPACE))
+            };
             let title = fe(Self::summary_title(self.race_fegame_type()));
             let page = self.result_pages().get(self.hud_state.pages.page as usize).copied().unwrap_or(ResultPage::Closed);
             // the race's own `HCongrats` is the first thing the queue shows (0x426D54), for
@@ -967,6 +1010,10 @@ impl App {
             let t = self.replay_save.opened.map_or(0, |o| (o.elapsed().as_secs_f64() * TICKS_PER_SEC_F64) as u64);
             let caret = (t / 17) % 2 == 0;
             h.replay_save_sprites(out, aspect, &bb, ReplaySaveDialog { label: fe(hud_str::REPLAY_SAVE_LABEL), name: &self.replay_save.name, caret, buttons: [fe(hud_str::REPLAY_SAVE_BUTTON_1), fe(hud_str::REPLAY_SAVE_BUTTON_2)], hover, pressed: pressed && hover.is_some() });
+            #[cfg(feature = "quest")]
+            if nfs_renderer::quest_active() {
+                Self::quest_replay_keyboard(h, out, aspect, self.fe.cursor);
+            }
         }
     }
 
@@ -1032,6 +1079,11 @@ impl App {
     /// ticks are left of the 2 s after the last move (0x4258D1; `RacePointer::frame`). The
     /// system pointer stays hidden (`controls.md` §4.152.1).
     pub(super) fn race_pointer_overlay(&mut self) {
+        // The last menu pointer is not a tracked ray. Never leave a cursor
+        // floating in the cockpit or over a replay after losing tracking.
+        if nfs_renderer::quest_active() && (!self.quest_replay_panel() || self.fe.cursor.is_none()) {
+            return;
+        }
         // PLATFORM GLUE: the pointer the front end left in its own letterboxed space, at the race's first
         // frame put where the window has it in the HUD's pixels (`events.rs` maps every later move so), as
         // the setup's own read of 0x5372A0(6) (0x425286…0x4252A2) — not a move
@@ -1067,8 +1119,10 @@ impl App {
         let aspect = self.hud_aspect();
         h.billboard_h.set(BILLBOARD.3);
         // 0x428328: "" left, 18157 right, the Esc hint alone (Spacebar byte 0)
-        let space = self.net_notice_space.then(|| fe(hud_str::HINT_SPACE));
-        let bb = Billboard { left: "", right: fe(hud_str::TITLE_RACE_INFO), hints: Some((fe(hud_str::HINT_ESC), space)) };
+        let (esc, next) = if nfs_renderer::quest_active() {
+            if nfs_game::photo::is_russian(strings) { ("Меню", "Далее") } else { ("Menu", "Continue") }
+        } else { (fe(hud_str::HINT_ESC), fe(hud_str::HINT_SPACE)) };
+        let bb = Billboard { left: "", right: fe(hud_str::TITLE_RACE_INFO), hints: Some((esc, self.net_notice_space.then_some(next))) };
         h.notice_sprites(&mut self.scene.sprites, aspect, &bb, fe(id));
     }
 }
@@ -1084,9 +1138,34 @@ impl App {
         (self.hud_state.hud_clock_base + self.tick as f64 + self.pause_offset + self.pause_ticks).max(0.0) as u64
     }
 
+    /// Results and both types of replay (automatic and loaded) still run
+    /// in the race loop, but share the front end's flat OpenXR surface.
+    pub(crate) fn quest_replay_panel(&self) -> bool {
+        nfs_renderer::quest_active() && self.fe.menu.is_none()
+            && (self.results.is_some() || self.playback_running() || self.replay_save.up)
+    }
+
+    /// Photo mode draws the free camera on the same flat surface as a replay.
+    pub(crate) fn quest_flat_panel(&self) -> bool {
+        self.quest_replay_panel() || (nfs_renderer::quest_active() && self.photo.active)
+    }
+
+    /// Live VR cockpit only. Menus, replays and other cameras keep their own UI.
+    pub(crate) fn quest_in_car(&self) -> bool {
+        self.cockpit_hud() && self.vehicle.is_some() && self.camera_view() == 1
+    }
+
+    fn cockpit_hud(&self) -> bool {
+        nfs_renderer::quest_active() && self.fe.menu.is_none() && !self.quest_flat_panel()
+    }
+
     /// The render target's aspect the HUD's 640 × 480 layout is anchored to (`Hud::anchor`, 0x41E480),
     /// 4:3 while there is no renderer.
     pub(crate) fn hud_aspect(&self) -> f32 {
+        if self.cockpit_hud() {
+            let (w, h) = nfs_renderer::QUEST_HUD;
+            return w as f32 / h as f32;
+        }
         self.renderer.as_ref().map(|r| r.aspect()).unwrap_or(HUD_REF_W / HUD_REF_H)
     }
 
@@ -1121,6 +1200,8 @@ impl App {
     /// [`App::hud_geometry`] for a renderer that is not in `self.renderer` (the one `start_race` holds locally
     /// through the whole load): that renderer's surface, the window's scale.
     pub(crate) fn hud_logical_on(&self, r: &Renderer) -> (u32, u32) {
+        if self.quest_flat_panel() { return Self::quest_replay_size(r.aspect()); }
+        if self.cockpit_hud() { return nfs_renderer::QUEST_HUD; }
         let (w, h, s) = self.glue.shot_target.unwrap_or_else(|| {
             let (w, h) = r.size();
             (w, h, self.window_scale())
@@ -1131,7 +1212,16 @@ impl App {
     /// The HUD's logical resolution in pixels, `W = physical W / scale`, `H = physical H / scale`
     /// (see [`App::hud_geometry`]).
     pub(crate) fn hud_logical(&self) -> (u32, u32) {
+        if self.quest_flat_panel() { return Self::quest_replay_size(self.hud_aspect()); }
+        if self.cockpit_hud() { return nfs_renderer::QUEST_HUD; }
         let (w, h, s) = self.hud_geometry();
         (((w as f32 / s).round() as u32).max(1), ((h as f32 / s).round() as u32).max(1))
+    }
+
+    // Flat sprites use the actual quad aspect, unlike the cockpit HUD.
+    // Keep native HUD controls legible and their hit boxes pixel-aligned.
+    pub(crate) fn quest_replay_size(aspect: f32) -> (u32, u32) {
+        let h = HUD_REF_H.max(HUD_REF_W / aspect);
+        ((h * aspect).round() as u32, h.round() as u32)
     }
 }

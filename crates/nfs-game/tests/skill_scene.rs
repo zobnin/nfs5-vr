@@ -135,6 +135,11 @@ fn canyon_st12_endw_barrier_stops_the_car_once() {
     let mut hits = 0u32;
     let mut max_forward = f32::MIN;
     for i in 0..128u64 {
+        // This bare-body fixture skips Car_ground. Supply its 32 Hz speed sample
+        // for the box penetration limit (0x4988E7), as a race would.
+        if i % 2 == 0 {
+            car.speed_est = car.horizontal_speed();
+        }
         if car.collide_props_all(std::slice::from_ref(barrier), 2 * i as u32).is_some() {
             hits += 1;
         }

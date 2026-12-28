@@ -94,9 +94,8 @@ pub struct RawTables {
 
 impl CareerTables {
     pub fn load(paths: &GamePaths) -> Result<Self, CareerError> {
-        let dir = paths.fe_data().join("Data");
         let read = |name: &'static str| -> Result<Vec<u8>, CareerError> {
-            let path = dir.join(name);
+            let path = paths.fe_table(name);
             std::fs::read(&path).map_err(|source| CareerError::Io { path, source })
         };
         let tbl = |file: &'static str| move |source| CareerError::Table { file, source };
@@ -1577,6 +1576,29 @@ impl Career {
         Ok(spent)
     }
 
+    fn offer_bonus(&self, tables: &CareerTables, car: &OwnedCar) -> i64 {
+        let model_year = car.record(tables).map_or(self.year, |c| c.year);
+        let age = i64::from(self.year) - i64::from(model_year);
+        mileage_score(age, car.mileage) + i64::from(car.wins / 5) - car.damage_pct as i64
+    }
+
+    /// Highest eight-digit ask in the full-price offer bands (score >= 100).
+    /// Keep the garage valuation when qualifying would require a discount.
+    /// Looking up the suggestion never rolls an offer or lists the car.
+    pub fn suggested_asking_price(&self, tables: &CareerTables, idx: usize) -> Option<u32> {
+        const MAX_ASK: i64 = 99_999_999;
+        let car = self.garage.get(idx)?;
+        let value = self.value_of(tables, car)?.min(MAX_ASK);
+        if value <= 0 {
+            return None;
+        }
+        let bonus = self.offer_bonus(tables, car);
+        // generate_offers truncates the percentage toward zero, so the
+        // premium must be strictly less than (bonus + 1)% of the value.
+        let premium = if bonus < 0 { 0 } else { (value * (bonus + 1) - 1) / 100 };
+        Some((value + premium).min(MAX_ASK) as u32)
+    }
+
     /// `SELLCAR` / `0x4F91C0(car, ask)`: list garage car `idx` on the used-car market at `ask`
     /// (`car+0x68C`, `+0x691 = 1`); the car stays owned until an offer is accepted. The original
     /// refuses to list a car when fewer than two remain (0x50FCB0).
@@ -1659,17 +1681,14 @@ impl Career {
     /// front end's generator 0x538040 it has just seeded from the clock (0x5A17EB, 0x538110);
     /// `CareerUi::market_tick` hands that stream in.
     pub fn generate_offers(&mut self, tables: &CareerTables, rand: &mut impl FnMut() -> u32) {
-        let year = self.year;
         let decide = |this: &Self, car: &OwnedCar, rand: &mut dyn FnMut() -> u32| -> Option<Offer> {
             let ask = car.asking_price? as i64;
             let value = this.value_of(tables, car)?;
             if value <= 0 {
                 return None;
             }
-            let model_year = car.record(tables).map(|c| c.year).unwrap_or(year);
-            let age = year as i64 - model_year as i64;
             let ratio = ((value - ask) as f64 * 100.0 / value as f64) as i64;
-            let score = ratio - car.damage_pct as i64 + 100 + mileage_score(age, car.mileage) + (car.wins / 5) as i64;
+            let score = ratio + 100 + this.offer_bonus(tables, car);
             let bracket = OFFER_BRACKETS.iter().rev().find(|(lo, hi, _, _)| (*lo..=*hi).contains(&score));
             let (pct, immediate) = bracket.map_or((0, true), |(_, _, p, i)| (*p, *i));
             Some(if immediate {
@@ -3065,6 +3084,52 @@ mod tests {
         assert_eq!(c.record_finale(&tables, &[0, 1, 2]), Some((true, 169)));
         assert_eq!(c.garage.len(), 1);
         assert_eq!(c.garage[0].car_id, 169);
+    }
+
+    #[test]
+    fn suggested_asking_price_stops_at_the_last_full_price_offer() {
+        let mut tables = stock_tables(vec![], &[], &[]);
+        tables.catalog[0].year = 1950;
+        let mut c = Career::default();
+        c.garage.push(OwnedCar::new(76, 0, 1));
+        c.garage.push(OwnedCar::new(76, 0, 2));
+        // Even when models match, the price belongs to the selected car.
+        c.garage[0].damage_pct = 23.0;
+        assert_eq!(c.suggested_asking_price(&tables, 0).map(i64::from), c.car_value(&tables, 0));
+        assert_eq!(c.suggested_asking_price(&tables, 2), None);
+        for (year, mileage, wins) in [(1950, 0, 0), (1956, 1000, 6), (1986, 500, 12), (1986, 17000, 0)] {
+            c.year = year;
+            c.garage[1].mileage = mileage;
+            c.garage[1].wins = wins;
+            let ask = c.suggested_asking_price(&tables, 1).unwrap();
+            assert!(c.garage.iter().all(|car| car.asking_price.is_none() && car.offer.is_none()));
+            if year == 1950 {
+                assert_eq!(ask, 10_295); // 9900 + just under 4%
+            }
+            c.list_for_sale(1, ask).unwrap();
+            c.generate_offers(&tables, &mut || 80);
+            assert_eq!(c.garage[1].offer, None);
+            c.generate_offers(&tables, &mut || 79);
+            assert_eq!(c.garage[1].offer, Some(ask));
+            c.withdraw_from_sale(1);
+            c.list_for_sale(1, ask + 1).unwrap();
+            c.generate_offers(&tables, &mut || 0);
+            assert!(c.garage[1].offer.unwrap() < ask + 1);
+            c.withdraw_from_sale(1);
+        }
+    }
+
+    #[test]
+    fn suggested_asking_price_fits_the_sale_field_and_skips_unvalued_cars() {
+        let mut tables = stock_tables(vec![], &[], &[]);
+        let mut c = Career::default();
+        c.garage.push(OwnedCar::new(76, 0, 500));
+        tables.catalog[0].price = 100_000_000;
+        assert_eq!(c.suggested_asking_price(&tables, 0), Some(99_999_999));
+        tables.catalog[0].price = 0;
+        assert_eq!(c.suggested_asking_price(&tables, 0), None);
+        tables.catalog.clear();
+        assert_eq!(c.suggested_asking_price(&tables, 0), None);
     }
 
     #[test]

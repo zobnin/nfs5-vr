@@ -154,6 +154,8 @@ impl App {
                 if let Some(p) = self.user_row(&profiles).and_then(|i| profiles.get(i)) {
                     match nfs_game::save::delete_profile(&nfs_game::save::save_dir(), p) {
                         Ok(()) => {
+                            #[cfg(feature = "quest")]
+                            self.touch.quest.forget_profile(&p.name);
                             self.fe.user_sel = None;
                             self.bind_lists();
                         }
@@ -438,6 +440,17 @@ impl App {
     /// once the out is over ([`Self::fe_layers_tick`], 0x4D2570). A layer with a swap already
     /// pending ignores the open (0x4D5DFB). Only a new, empty layer shows its screen at once.
     pub(crate) fn fe_open(&mut self, name: &str, offset: i32, record: bool) {
+        // A trimmed PC installation can lack the opening clip. The movie
+        // widget then never receives an end-of-stream event, and there is
+        // no keyboard on the headset to skip this screen.
+        let (name, record) = if name == "careerfirst" && nfs_renderer::quest_active()
+            && GamePaths::find_file(&self.paths.fe_data().join("Movies"), "er1pc-av.mad").is_none()
+        {
+            tracing::info!("Quest: Evolution intro absent, opening tournaments");
+            ("tournament", true)
+        } else {
+            (name, record)
+        };
         let step = self.fe.nav.open(name, offset, record);
         tracing::debug!(name, offset, record, ignored = step.ignored, nav = self.fe.nav.describe(), "front end: 0x4D2100");
         self.fe_sound(0);
@@ -629,6 +642,12 @@ impl App {
     /// the way the start-up movies do, and hand them back (`intro_event`).
     pub(crate) fn start_idle_movie(&mut self) {
         self.idle_movie_due = false;
+        // Keep the headset panel and Touch actions alive instead of handing
+        // the renderer to the standalone SDL attract-mode player.
+        if nfs_renderer::quest_active() {
+            self.fe.main_music_stamp = self.fe_timer_ticks();
+            return;
+        }
         let (Some(renderer), Some(window)) = (self.renderer.take(), self.window.take()) else { return };
         if self.snd.audio.is_none() {
             self.snd.audio = nfs_audio::AudioOutput::new().map_err(|e| tracing::warn!(error = %e, "audio disabled")).ok();

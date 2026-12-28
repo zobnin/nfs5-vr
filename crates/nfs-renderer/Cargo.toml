@@ -42,3 +42,10 @@ libc = "0.2"
 # the WGSL test runs every composed shader through naga's front end and validator: the version and
 # the front end wgpu 30 already builds (no new feature reaches the game's build)
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
+
+[features]
+quest = ["dep:openxr", "dep:ndk-context"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+openxr = { version = "0.23", optional = true }
+ndk-context = { version = "0.1", optional = true }

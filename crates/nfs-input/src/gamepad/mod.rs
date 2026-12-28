@@ -83,8 +83,18 @@ pub enum Button {
     RightThumb,
 }
 
+/// A short output for controllers owned by the platform rather than SDL.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControllerPulse {
+    pub hands: [f32; 2],
+    pub duration_ms: u32,
+    pub impact: bool,
+}
+
 /// The port's own `Gamepads` state (the SDL context lives in [`Devices`]).
 pub struct Gamepads {
+    /// Consumed on the platform's next input poll, even if several ticks ran.
+    pub controller_pulse: Option<ControllerPulse>,
     /// PLATFORM GLUE: a pad on the touch screen (the application's), read as a standard pad
     virtual_pad: Option<PadSnapshot>,
     devices: Option<Devices>,
@@ -413,7 +423,7 @@ impl Gamepads {
 
     /// The pads' state over `devices` (`None`: no device layer), nothing latched, armed or queued yet.
     fn with_devices(devices: Option<Devices>) -> Self {
-        Self { devices, stick_latch: [false; 5], menu_hold: Default::default(), rumbler: Default::default(), rumble_test: None, trigger_rumble: false, records_buf: Vec::new(), haptic_armed: false, ff_hotplug: false, pad_hotplug: false, virtual_pad: None, last_pad: None }
+        Self { devices, controller_pulse: None, stick_latch: [false; 5], menu_hold: Default::default(), rumbler: Default::default(), rumble_test: None, trigger_rumble: false, records_buf: Vec::new(), haptic_armed: false, ff_hotplug: false, pad_hotplug: false, virtual_pad: None, last_pad: None }
     }
 
     /// TOOLING (the server's headless re-simulation): no device layer at all, as on a machine where SDL's joystick support is
@@ -606,6 +616,8 @@ pub enum PadKind {
     PlayStation,
     /// letters by the labels SDL reports; + and − , L, R (Switch Pro, Joy-Cons, GameCube)
     Nintendo,
+    /// OpenXR Touch controllers. Selected by the VR front end, never by SDL.
+    Quest,
 }
 
 impl PadKind {

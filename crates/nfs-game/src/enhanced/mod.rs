@@ -177,8 +177,8 @@ mod tests {
         // version 3 is stored as it is (1 = the temporal smoothing-only level)
         assert_eq!(get(r#"{"version":3,"levels":{"E34":1}}"#), if mac { 1 } else { 0 });
         assert_eq!(get(r#"{"version":3,"levels":{"E34":7}}"#), if mac { 7 } else { 0 });
-        // the writer is version 7
-        assert!(file_text(&Enhancements::all()).contains("\"version\": 7"));
+        // the writer is version 8
+        assert!(file_text(&Enhancements::all()).contains("\"version\": 8"));
         // ENHANCEMENT E41: a file written before off / on (version <= 6): any level above 0 is on, 0 stays off
         let e41 = |t: &str| parse_file(t).level(nfs_renderer::E41);
         assert_eq!(e41(r#"{"version":5,"levels":{"E41":1}}"#), 1);
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!((e.level(E1), e.level(E3)), (3, 0));
         // no override: the file, else the defaults
         assert_eq!(load_with(None, Some(r#"{"levels":{"E1":1}}"#)).0.level(E1), 1);
-        assert_eq!(load_with(None, None).0, Enhancements::all());
+        assert_eq!(load_with(None, None).0, Enhancements::preset_defaults());
     }
 
     #[test]

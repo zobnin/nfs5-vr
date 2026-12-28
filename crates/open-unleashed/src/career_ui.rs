@@ -99,7 +99,7 @@ impl MissionStart {
     /// record, so the record whose launch words (`nfs_game::replay::mission_words`) and scene equal the recorded
     /// ones is the mission the block described. `None` when no record matches (another install's file).
     pub fn from_replay_words(paths: &GamePaths, words: &[i32; 12], scene: Option<i16>) -> Option<Self> {
-        let data = std::fs::read(paths.fe_data().join("Data").join("nfs5.fac")).ok()?;
+        let data = std::fs::read(paths.fe_table("nfs5.fac")).ok()?;
         let missions = nfs_formats::career::parse_missions(&data).ok()?;
         let index = missions.iter().position(|m| nfs_game::replay::mission_words(m) == *words && scene.is_none_or(|s| s == m.scene))?;
         let mission = missions[index].clone();

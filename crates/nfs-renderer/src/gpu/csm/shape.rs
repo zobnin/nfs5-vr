@@ -32,6 +32,9 @@ pub(in crate::gpu) struct MeshShape {
     pub upright: bool,
     /// the part's height in mesh space (m; the track's articles and props are not scaled): TEST GLUE's small-parts rule
     pub height: f32,
+    /// Local box about the same centre as the sphere. Static meshes only.
+    #[cfg(feature = "quest")]
+    pub half: [f32; 3],
 }
 
 /// SHADOW-UNIFY: whether a scenery part of bounding radius `radius` (m, world) and `shape` is terrain-like, so no caster under
@@ -74,7 +77,13 @@ pub(in crate::gpu) fn mesh_bounds(vertices: &[Vertex]) -> ([f32; 3], f32, MeshSh
     let r2 = vertices.iter().map(|v| (0..3).map(|i| (v.position[i] - c[i]) * (v.position[i] - c[i])).sum::<f32>()).fold(0.0, f32::max);
     let up = vertices.iter().map(|v| v.normal[1].abs()).sum::<f32>() / vertices.len() as f32;
     let height = hi[1] - lo[1];
-    let shape = MeshShape { flat: height < FLAT_THICKNESS && up > FLAT_UP, upright: up < UPRIGHT_UP || (up < BUILT_UP && height < BUILT_HEIGHT), height };
+    let shape = MeshShape {
+        flat: height < FLAT_THICKNESS && up > FLAT_UP,
+        upright: up < UPRIGHT_UP || (up < BUILT_UP && height < BUILT_HEIGHT),
+        height,
+        #[cfg(feature = "quest")]
+        half: std::array::from_fn(|i| (c[i] - lo[i]).max(hi[i] - c[i])),
+    };
     (c, r2.sqrt(), shape)
 }
 
@@ -87,6 +96,8 @@ mod tests {
         let v = |x: f32, y: f32, z: f32| Vertex { position: [x, y, z], normal: [0.0, 1.0, 0.0], uv: [0.0; 2], color: [1.0; 4] };
         let (c, r, shape) = mesh_bounds(&[v(0.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(1.0, 2.0, 0.0)]);
         assert_eq!(c, [1.0, 1.0, 0.0]);
+        #[cfg(feature = "quest")]
+        assert_eq!(shape.half, [1.0, 1.0, 0.0]);
         assert!((r - 2f32.sqrt()).abs() < 1e-6);
         assert!(!shape.flat);
     }

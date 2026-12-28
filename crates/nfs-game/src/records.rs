@@ -115,7 +115,7 @@ impl Records {
     /// 0x4FAE20: seed `SaveData\nfs5.trk` from `FEData\Data\nfs5.trk` when it does not exist, read
     /// it back and apply the empty-slot fixup. A save that cannot be read falls back to the seed.
     pub fn load(paths: &GamePaths, save: &Path) -> Self {
-        let seed_path = paths.fe_data().join("Data").join("nfs5.trk");
+        let seed_path = paths.fe_table("nfs5.trk");
         // 0x4FAE20 re-reads the file into the live buffer: an unsaved filing is gone
         *STAGED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let seed = std::fs::read(&seed_path).ok();
@@ -139,7 +139,7 @@ impl Records {
     /// (`CopyFileA` with fail-if-exists 0, so it overwrites), 0x4FAFB0 frees the table and
     /// 0x4FAE20 reads it back.
     pub fn reset(paths: &GamePaths, save: &Path) -> Self {
-        let seed_path = paths.fe_data().join("Data").join("nfs5.trk");
+        let seed_path = paths.fe_table("nfs5.trk");
         if let Err(e) = std::fs::copy(&seed_path, save) {
             tracing::warn!(error = %e, "track records not reset");
         }

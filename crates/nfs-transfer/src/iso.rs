@@ -1,20 +1,95 @@
-//! An ISO9660 image reader (2048-byte sectors): the Joliet tree when the image has one (long names, mixed case, what a
+//! An ISO9660 image reader (ISO and raw single data tracks): the Joliet tree when the image has one (long names, mixed case, what a
 //! Windows disc of 2000 carries), else the primary tree with its `;1` version suffixes stripped. No Rock Ridge, no
-//! multi-extent files, no raw 2352-byte sectors (a CUE/BIN has to be converted to ISO first).
+//! multi-extent files or multi-track layouts. Select the BIN for a single-track BIN/CUE pair.
 
 use crate::dataset::{Source, SourceFile, select};
 use crate::{Error, Result};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SECTOR: u64 = 2048;
+const RAW: u64 = 2352;
+const SYNC: [u8; 12] = [0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0];
+
+/// Logical ISO offsets never include CD sync bytes, headers, checksums or parity.
+/// One descriptor can serve parallel transfer readers and SAF content URIs.
+#[derive(Clone)]
+struct Disc {
+    file: Arc<File>,
+    mode: u8,
+    len: u64,
+}
+
+impl Disc {
+    fn detect(file: File) -> Result<Self> {
+        let file = Arc::new(file);
+        let len = file.metadata()?.len();
+        let mut head = [0; 16];
+        crate::at::At::new(file.clone(), 16 * SECTOR).read_exact(&mut head)?;
+        if &head[1..6] == b"CD001" {
+            return Ok(Self { file, mode: 0, len });
+        }
+        crate::at::At::new(file.clone(), 16 * RAW).read_exact(&mut head)?;
+        let mode = if head[..12] == SYNC {
+            match head[15] {
+                1 | 2 => head[15],
+                _ => return Err(not_iso("expected a MODE1 or MODE2 data track")),
+            }
+        } else { 0 };
+        let len = if mode == 0 { len } else { len / RAW * SECTOR };
+        Ok(Self { file, mode, len })
+    }
+
+    fn reader(&self, at: u64) -> Box<dyn Read + Send> {
+        if self.mode == 0 {
+            return Box::new(crate::at::At::new(self.file.clone(), at));
+        }
+        let start = at / SECTOR * RAW;
+        Box::new(Track {
+            input: BufReader::with_capacity(32 * RAW as usize, crate::at::At::new(self.file.clone(), start)),
+            mode: self.mode,
+            skip: (at % SECTOR) as usize,
+            data: [0; RAW as usize],
+            pos: SECTOR as usize,
+        })
+    }
+}
+
+struct Track {
+    input: BufReader<crate::at::At>,
+    mode: u8,
+    skip: usize,
+    data: [u8; RAW as usize],
+    pos: usize,
+}
+
+impl Read for Track {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() { return Ok(0); }
+        let header = if self.mode == 1 { 16 } else { 24 };
+        if self.pos == SECTOR as usize {
+            if self.input.read(&mut self.data[..1])? == 0 { return Ok(0); }
+            self.input.read_exact(&mut self.data[1..])?;
+            if self.data[..12] != SYNC || self.data[15] != self.mode ||
+                (self.mode == 2 && (self.data[18] & 0x20 != 0 || self.data[16..20] != self.data[20..24])) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid data sector or MODE2 Form 2"));
+            }
+            self.pos = std::mem::take(&mut self.skip);
+        }
+        let n = dst.len().min(SECTOR as usize - self.pos);
+        let start = header + self.pos;
+        dst[..n].copy_from_slice(&self.data[start..start + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
 
 pub struct IsoSource {
     path: PathBuf,
     /// the image, opened once: a picked document may not be opened again by its path
-    file: Arc<File>,
+    disc: Disc,
     /// (byte offset, size) per file of the set, by `SourceFile::idx`
     extents: Vec<(u64, u64)>,
     files: Vec<SourceFile>,
@@ -86,9 +161,10 @@ impl IsoSource {
     }
 
     /// An image already open (a descriptor the platform's picker handed over); `label` names it in messages.
-    pub fn from_file(mut f: File, label: &Path) -> Result<Self> {
+    pub fn from_file(f: File, label: &Path) -> Result<Self> {
         let path = label;
-        let len = f.metadata()?.len();
+        let disc = Disc::detect(f)?;
+        let len = disc.len;
         // volume descriptors from sector 16: 1 = primary, 2 = supplementary (Joliet has the escape `%/@`, `%/C` or `%/E`), 255 = end
         let mut primary: Option<[u8; 34]> = None;
         let mut joliet: Option<[u8; 34]> = None;
@@ -96,7 +172,7 @@ impl IsoSource {
             if (sec + 1) * SECTOR > len {
                 break;
             }
-            f.seek(SeekFrom::Start(sec * SECTOR))?;
+            let mut f = disc.reader(sec * SECTOR);
             let mut d = [0u8; 2048];
             f.read_exact(&mut d)?;
             if &d[1..6] != b"CD001" {
@@ -131,7 +207,7 @@ impl IsoSource {
             if dir_bytes > 256 << 20 || raw.len() > 500_000 {
                 return Err(not_iso("the directory tree is too large"));
             }
-            f.seek(SeekFrom::Start(ext * SECTOR))?;
+            let mut f = disc.reader(ext * SECTOR);
             let mut buf = vec![0u8; size as usize];
             f.read_exact(&mut buf)?;
             for r in parse_dir(&buf) {
@@ -155,7 +231,7 @@ impl IsoSource {
             }
         }
         let files = select(raw);
-        Ok(Self { path: path.to_path_buf(), file: Arc::new(f), extents, files, joliet: use_joliet })
+        Ok(Self { path: path.to_path_buf(), disc, extents, files, joliet: use_joliet })
     }
 
     /// Whether the long (Joliet) names were used; without them the names of the data would be cut to 8.3.
@@ -171,9 +247,10 @@ impl Source for IsoSource {
     }
     fn open(&self, file: &SourceFile, offset: u64) -> Result<Box<dyn Read + Send + '_>> {
         let (start, size) = self.extents[file.idx];
-        let r = crate::at::At::new(self.file.clone(), start + offset.min(size));
+        let r = self.disc.reader(start + offset.min(size));
         Ok(Box::new(r.take(size.saturating_sub(offset))))
     }
+    fn is_disc(&self) -> bool { true }
     fn describe(&self) -> String {
         format!("disc image {}{}", self.path.display(), if self.joliet { "" } else { " (no Joliet tree: file names are in the primary tree's capitals)" })
     }
@@ -340,6 +417,37 @@ pub(crate) mod tests {
         let names: Vec<_> = s.files().iter().map(|f| f.path.as_str()).collect();
         assert_eq!(names, ["FEData/Data/NFS5.CAR", "GameData/Track/ALPS.CRP"]);
         std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn raw_tracks_preserve_logical_offsets_and_reject_bad_sectors() {
+        let data: Vec<u8> = (0..7319).map(|n| (n % 253) as u8).collect();
+        let iso = make_iso(&[("GameData/Track/Alps.crp", &data), ("FEData/Data/NFS5.car", b"x")], true);
+        for (mode, header) in [(1, 16), (2, 24)] {
+            let mut raw = Vec::new();
+            for sector in iso.chunks(2048) {
+                let mut r = [0u8; 2352];
+                r[..12].copy_from_slice(&SYNC);
+                r[15] = mode;
+                r[header..header + sector.len()].copy_from_slice(sector);
+                raw.extend_from_slice(&r);
+            }
+            let path = temp("track.bin", &raw);
+            let source = crate::dataset::open_file(File::open(&path).unwrap(), Path::new("picked document")).unwrap();
+            let entry = source.find("GameData/Track/Alps.crp").unwrap();
+            for offset in [0, 1, 2047, 2048, 4129, data.len()] {
+                let mut read = Vec::new();
+                source.open(entry, offset as u64).unwrap().read_to_end(&mut read).unwrap();
+                assert_eq!(read, &data[offset..]);
+            }
+            drop(source);
+            raw[17 * 2352 + 15] = 0;
+            std::fs::write(&path, &raw).unwrap();
+            assert!(IsoSource::open(&path).is_err());
+            std::fs::write(&path, &raw[..17 * 2352 - 1]).unwrap();
+            assert!(IsoSource::open(&path).is_err());
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

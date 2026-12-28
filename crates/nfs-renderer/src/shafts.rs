@@ -16,10 +16,31 @@ use crate::wgsl::{self, DepthKind};
 pub struct Shafts {
     /// the sun's point in the pass's image, 0..1, y down (it may lie outside: the sun off the screen)
     pub uv: [f32; 2],
+    /// Tracked views project the actual sky disc after the headset pose is known.
+    pub centre: Option<glam::Vec3>,
     /// 0..1: the app's fade (the sun's distance beyond the screen edge)
     pub strength: f32,
     /// the light's colour (display-referred values, 0..1)
     pub tint: [f32; 3],
+}
+
+impl Shafts {
+    pub fn edge_fade(uv: [f32; 2]) -> f32 {
+        let over = (-uv[0]).max(uv[0] - 1.0).max(-uv[1]).max(uv[1] - 1.0).max(0.0);
+        nfs_math::smooth01((1.0 - over / 0.6).clamp(0.0, 1.0))
+    }
+
+    pub(crate) fn for_view(mut self, vp: glam::Mat4) -> Option<Self> {
+        if let Some(centre) = self.centre {
+            let clip = vp * centre.extend(1.0);
+            if clip.w <= 0.0 {
+                return None;
+            }
+            self.uv = [0.5 + 0.5 * clip.x / clip.w, 0.5 - 0.5 * clip.y / clip.w];
+            self.strength *= Self::edge_fade(self.uv);
+        }
+        (self.strength > 0.0).then_some(self)
+    }
 }
 
 #[repr(C)]
@@ -95,7 +116,7 @@ const CUT_M: f32 = 1.5;
 /// E13-RESOLVE: the depth image value of a point [`CUT_M`] from the eye for the planes `near` / `far`: the inverse of WGSL's
 /// `linear_z` (`near * far / (far - d * (far - near))`), so `linear_z(d) < CUT_M` exactly when `d < cut_depth(..)` (the function
 /// rises with `d`): the folded composite's triangle at this depth under a less-equal test lights the samples the old test did.
-fn cut_depth(near: f32, far: f32) -> f32 {
+pub(crate) fn cut_depth(near: f32, far: f32) -> f32 {
     far * (1.0 - near / CUT_M) / (far - near)
 }
 

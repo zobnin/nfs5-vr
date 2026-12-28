@@ -347,6 +347,13 @@ pub struct Dependency {
     pub cond: Cond,
 }
 
+impl Dependency {
+    // In tracked views E13 can read each eye's depth directly and blend into LDR.
+    fn applies(&self, quest: bool) -> bool {
+        !(quest && self.entry == E13 && self.cond == Cond::Needs(E7))
+    }
+}
+
 /// Every dependency / override of the enhancements (the panel's inactive rows; the renderer documents them here too).
 /// Only RULES THE CODE ENFORCES are listed: a "needs" that the help texts mention but no gate checks is not here (E36's beams and
 /// E15 spotlights, E24 and E15, E19's fog glow which does not need HDR, E22's levels
@@ -465,7 +472,7 @@ impl Enhancements {
     /// Why entry `entry` has no effect now, `None` when it acts (or nothing is known to block it). The first unmet row of [`DEPENDS`].
     pub fn blocked(&self, entry: Switch) -> Option<Blocked> {
         let eff = self.effective();
-        DEPENDS.iter().enumerate().filter(|(_, d)| d.entry == entry).find_map(|(i, d)| {
+        DEPENDS.iter().enumerate().filter(|(_, d)| d.entry == entry && d.applies(crate::quest_active())).find_map(|(i, d)| {
             let hit = match d.cond {
                 Cond::Needs(t) => self.levels[t.0 as usize] == 0,
                 // UPSCALE-SOFT: a temporal one with E7 off does not run, so it blocks nothing
@@ -486,7 +493,7 @@ impl Enhancements {
         let mut e = self.effective();
         loop {
             let mut changed = false;
-            for d in DEPENDS {
+            for d in DEPENDS.iter().filter(|d| d.applies(crate::quest_active())) {
                 let Cond::Needs(t) = d.cond else { continue };
                 let (k, i) = (t.0 as usize, d.entry.0 as usize);
                 if e.levels[k] == 0 && e.levels[i] != 0 {
@@ -633,9 +640,33 @@ impl Enhancements {
         self.describe_in(REGISTRY)
     }
 
+    /// Quest uses the game's own lighting, fog, shadows and reflection layers.
+    /// Start with the original set so a new enhancement cannot opt itself in.
+    /// Only generated presets use this list. Individual menu choices still work.
+    pub fn preset_defaults() -> Self {
+        if crate::quest_active() { Self::quest_preset(None) } else { Self::all() }
+    }
+
+    fn quest_preset(candidate: Option<Self>) -> Self {
+        let mut out = Self::ORIGINAL;
+        // Leave MSAA off on first launch and Defaults. Keep it selectable
+        // individually and honour a measured level from the automatic preset.
+        if let Some(set) = candidate {
+            out.set_level(E1, set.level(E1));
+        }
+        for (key, max) in [(E2, 3), (E5, 3), (E13, 2), (E41, 1), (E42, 1)] {
+            out.set_level(key, candidate.map_or(max, |set| set.level(key).min(max)));
+        }
+        out
+    }
+
+    fn for_preset(self) -> Self {
+        if crate::quest_active() { Self::quest_preset(Some(self)) } else { self }
+    }
+
     /// The light preset ([`LITE_PRESET`]): the listed entries at their level, the rest off.
     pub fn lite() -> Self {
-        Self::lite_in(REGISTRY, LITE_PRESET.iter().map(|(s, l)| (s.token(), *l)))
+        Self::lite_in(REGISTRY, LITE_PRESET.iter().map(|(s, l)| (s.token(), *l))).for_preset()
     }
 
     /// A preset table of `(token, level)` over a registry: the listed tokens at their level (clamped), the rest off, an unknown or

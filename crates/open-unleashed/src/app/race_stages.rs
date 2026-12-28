@@ -715,10 +715,10 @@ impl App {
             // for the mission flag): the reset gear 0x49E228; AutoShift runs for an AI car either way (0x49E885)
             vehicle.automatic = automatic;
             // the remote car's `carinfo` options: `.TRACTION` 0x23B → `carinfo+0x20` (`Vehicle::tcs`),
-            // `.TRANSMISSION` 0x221 → `+0xC`, `.ABS` 0x23A → `+0x24` (no field of the port's
-            // vehicle: the ABS arm 0x4A2308 / 0x4A23CC is not ported, `physics.md` §5.4)
+            // `.TRANSMISSION` 0x221 → `+0xC`, `.ABS` 0x23A → `+0x24`.
             if let Some(rec) = seat_rec {
                 use nfs_net::launchcar::id as cid;
+                vehicle.abs = rec.num(cid::ABS).is_some_and(|v| v != 0);
                 vehicle.tcs = rec.num(cid::TRACTION).is_some_and(|v| v != 0);
                 vehicle.automatic = rec.num(cid::TRANSMISSION).is_none_or(|v| v == 1);
                 tracing::info!(
@@ -818,7 +818,7 @@ impl App {
         // of a cops race none; a police mission's two count likewise.
         let traffic_count = self.traffic_slots();
         if traffic_count > 0 {
-            let trk = std::fs::read(self.paths.fe_data().join("Data").join("nfs5.trk"))
+            let trk = std::fs::read(self.paths.fe_table("nfs5.trk"))
                 .ok()
                 .and_then(|d| nfs_formats::career::parse_track_table(&d).ok())
                 .unwrap_or_default();
@@ -1040,7 +1040,7 @@ impl App {
             self.road.cop_count = fe0_cops.len() as u32;
         }
         if self.road.cops_enabled {
-            let trk = std::fs::read(self.paths.fe_data().join("Data").join("nfs5.trk"))
+            let trk = std::fs::read(self.paths.fe_table("nfs5.trk"))
                 .ok()
                 .and_then(|d| nfs_formats::career::parse_track_table(&d).ok())
                 .unwrap_or_default();

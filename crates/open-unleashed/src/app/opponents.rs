@@ -56,7 +56,7 @@ impl App {
 
     /// `nfs5.per`, the 35 driver records (`career.md` §4).
     pub(crate) fn per_table(paths: &GamePaths) -> Vec<nfs_formats::career::Personality> {
-        std::fs::read(paths.fe_data().join("Data").join("nfs5.per"))
+        std::fs::read(paths.fe_table("nfs5.per"))
             .ok()
             .and_then(|d| nfs_formats::career::parse_personalities(&d).ok())
             .unwrap_or_default()

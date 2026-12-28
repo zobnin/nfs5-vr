@@ -23,6 +23,41 @@ mod adapt;
 mod ao;
 mod bloom;
 mod camera;
+#[cfg(all(target_os = "android", feature = "quest"))]
+mod quest;
+#[cfg(all(target_os = "android", feature = "quest"))]
+pub use quest::{Input as QuestInput, ViewMode as QuestView};
+#[cfg(any(test, feature = "quest"))]
+#[path = "quest/pose.rs"]
+mod quest_pose;
+#[cfg(any(test, feature = "quest"))]
+#[path = "quest/display.rs"]
+mod quest_display;
+#[cfg(feature = "quest")]
+#[path = "quest/trace.rs"]
+pub mod quest_trace;
+#[cfg(feature = "quest")]
+pub use quest_display::{QuestDisplay, QuestModes};
+#[cfg(any(test, all(target_os = "android", feature = "quest")))]
+#[path = "quest/nav.rs"]
+mod quest_nav;
+
+pub const QUEST_HUD: (u32, u32) = (720, 480);
+
+/// The flat Android importer lives in a separate process. The desktop preview
+/// uses the same cockpit settings, without creating a runtime or a session.
+pub fn quest_active() -> bool {
+    #[cfg(feature = "quest")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            (cfg!(target_os = "android") && std::env::var("NFS5_VR").as_deref() == Ok("1"))
+                || std::env::var("NFS5_VR_PREVIEW").as_deref() == Ok("1")
+        })
+    }
+    #[cfg(not(feature = "quest"))]
+    { false }
+}
 mod camfx;
 mod classes;
 mod coat;
@@ -300,6 +335,9 @@ pub struct DrawItem {
     /// material's `depth_bias` and offset the screen z the same way ([`depth_bias_offset`],
     /// `RE/notes/thrash.md` §6d.3).
     pub depth_bias: i32,
+    /// Keep the full-detail car's material layers close to their surfaces
+    /// when seen from outside in VR. Does not apply to lamp effects.
+    pub vr_exterior_car: bool,
     /// The alpha test `GREATER 10` for this draw alone — Thrash 0x24 ← 10 at the start of the
     /// car's effect pass (0x43D83E), which the lamp glare 0x43CDD0 draws under (its texel alpha
     /// times the vertex alpha `b`), where the night beam 0x43D4F0 puts 0 around its own draw
@@ -462,7 +500,7 @@ pub const CSM_SKID: u16 = 64;
 impl Default for DrawItem {
     /// The plain opaque item `new` starts from (mesh and material 0, the identity transform).
     fn default() -> Self {
-        Self { mesh: MeshId::default(), material: MaterialId::default(), transform: Mat4::IDENTITY, light: [1.0; 3], alpha: 1.0, uv_offset: [0.0; 2], layer_light: None, headlit: false, uv_lit: false, uv_piece: false, shadow: None, early: false, depth_bias: 0, alpha_test: false, alpha_ref: 10, sky: None, main_view_only: false, sky_pass: false, fog_w: 0.0, fakesort_near: false, overlay: false, mirrored: false, csm: 0, soft: 0.0, hdr_boost: 1.0, water: false, particle: 0, wet: 0.0, shadow_only: false, motion_id: 0, cover: 0.0, near_env: false }
+        Self { mesh: MeshId::default(), material: MaterialId::default(), transform: Mat4::IDENTITY, light: [1.0; 3], alpha: 1.0, uv_offset: [0.0; 2], layer_light: None, headlit: false, uv_lit: false, uv_piece: false, shadow: None, early: false, depth_bias: 0, vr_exterior_car: false, alpha_test: false, alpha_ref: 10, sky: None, main_view_only: false, sky_pass: false, fog_w: 0.0, fakesort_near: false, overlay: false, mirrored: false, csm: 0, soft: 0.0, hdr_boost: 1.0, water: false, particle: 0, wet: 0.0, shadow_only: false, motion_id: 0, cover: 0.0, near_env: false }
     }
 }
 
@@ -779,6 +817,9 @@ pub struct Scene {
     pub ambient: f32,
     /// `MIRROR` race option: the world is drawn x-flipped (sprites unaffected).
     pub mirror: bool,
+    /// Rasterize only this part of an offscreen view (x, y, width, height).
+    /// Coordinates, viewport and projection are still for the whole view.
+    pub mesh_scissor: Option<[u32; 4]>,
     /// The headlight projector, world → the player car's light frame (0x4526C0), when the car's
     /// lamps are lit; `headlit` items then take 0x452910's weight from `Renderer::set_headlight_map`.
     pub headlight: Option<Mat4>,
@@ -950,6 +991,6 @@ impl Scene {
 
 impl Default for Scene {
     fn default() -> Self {
-        Self { items: Vec::new(), sprites: Vec::new(), fe_screen: false, clear_color: [0.35, 0.55, 0.85, 1.0], sun_direction: Vec3::new(0.4, 1.0, 0.3).normalize(), ambient: 0.35, mirror: false, headlight: None, headlight_decal: false, headlight_gain: 1.0, beacon: None, fog: None, sky_fog: None, lens_probe: None, refl: 0.0, shadows: ShadowLights::NONE, water: None, spots: Spots::default(), lamps: Lamps::default(), shafts: None, ao: false, eye: false, motion: None, rain: None, dof: None, haze: None, drops: None, contacts: Contacts::default(), sun_cars: SunCars::default(), cover: Default::default(), lbeam: None, near_sky: NearSky::Original }
+        Self { items: Vec::new(), sprites: Vec::new(), fe_screen: false, clear_color: [0.35, 0.55, 0.85, 1.0], sun_direction: Vec3::new(0.4, 1.0, 0.3).normalize(), ambient: 0.35, mirror: false, mesh_scissor: None, headlight: None, headlight_decal: false, headlight_gain: 1.0, beacon: None, fog: None, sky_fog: None, lens_probe: None, refl: 0.0, shadows: ShadowLights::NONE, water: None, spots: Spots::default(), lamps: Lamps::default(), shafts: None, ao: false, eye: false, motion: None, rain: None, dof: None, haze: None, drops: None, contacts: Contacts::default(), sun_cars: SunCars::default(), cover: Default::default(), lbeam: None, near_sky: NearSky::Original }
     }
 }

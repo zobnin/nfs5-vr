@@ -586,7 +586,10 @@ impl Hud {
     fn replay_save_rows() -> [f32; 4] {
         let step = (HUD_BUTTON.1 as f64 * 1.4) as f32;
         let three = (HUD_BUTTON.1 as f64 * 1.4 * 3.0) as f32;
-        let field = ((HUD_REF_H / 2.0) as f64 - three as f64 * 0.5).trunc() as f32;
+        // The Quest ray keyboard occupies the top half of this dialog.
+        // Shift both the drawn rows and their pointer hit boxes together.
+        let drop = if nfs_renderer::quest_active() { 76.0 } else { 0.0 };
+        let field = ((HUD_REF_H / 2.0) as f64 - three as f64 * 0.5).trunc() as f32 + drop;
         let b0 = (field + step).trunc();
         let b1 = (b0 + step).trunc();
         [field, b0, b1, (b1 - three).trunc()]

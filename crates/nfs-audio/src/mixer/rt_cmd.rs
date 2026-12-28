@@ -105,6 +105,12 @@ pub(super) struct Latency {
 /// without asking the callback.
 pub(super) struct TxState {
     pub(super) prod: Producer<Cmd>,
+    // A suspended device must not block an OpenXR frame. While recovery
+    // commands are outstanding, nothing newer can enter the main ring.
+    nonblocking: bool,
+    stalled: bool,
+    deferred: Vec<Cmd>,
+    rejected_from: Option<u32>,
     /// what the callback gave back to be freed here (the reverb a rate change replaced)
     pub(super) gc: Consumer<Gc>,
     /// the next handle ([`VoiceId`]), numbered in call order as the library's start does
@@ -119,9 +125,10 @@ pub(super) struct TxState {
 }
 
 pub(super) struct Tx {
-    pub(super) state: Mutex<TxState>,
+    pub(super) state: Arc<Mutex<TxState>>,
     pub(super) snap: Arc<Mutex<Snapshot>>,
     pub(super) lat: Arc<Latency>,
+    pub(super) focus_paused: Arc<AtomicBool>,
     /// the buses `set_env` left, `[0x6B4A0C]` / `[0x6B4A0D]`
     pub(super) bus: [AtomicI8; 2],
     /// TEST GLUE: `NFS_AUDIO_DUMP` — no device, the mixer runs on the calling thread
@@ -132,10 +139,14 @@ pub(super) struct Tx {
 pub(super) struct Core {
     pub(super) shared: Shared,
     pub(super) rx: Consumer<Cmd>,
+    // Only the nonblocking producer can leave work beyond the end of the ring.
+    recovery: Option<Arc<Mutex<TxState>>>,
+    deferred: Vec<Cmd>,
     pub(super) gc: Producer<Gc>,
     pub(super) applied: u64,
     pub(super) snap: Arc<Mutex<Snapshot>>,
     pub(super) lat: Arc<Latency>,
+    pub(super) focus_paused: Arc<AtomicBool>,
     pub(super) device_rate: u32,
 }
 
@@ -152,6 +163,54 @@ pub(super) const PUSH_WAIT: std::time::Duration = std::time::Duration::from_mill
 pub(super) const RT_VOICES: usize = 512;
 
 pub(super) const RT_FRAMES: usize = 1 << 15;
+
+enum Deferred {
+    Added,
+    Replaced,
+    Dropped,
+}
+
+impl TxState {
+    /// Called only after a Quest overflow. No new voice is accepted until
+    /// this batch is taken. Thus storage is bounded by existing handles,
+    /// independently of the number of frames the headset sleeps for.
+    fn defer(&mut self, cmd: Cmd) -> Deferred {
+        if !self.stalled {
+            tracing::warn!("Quest mixer suspended, retaining stop and configuration commands");
+            self.stalled = true;
+        }
+        match &cmd {
+            Cmd::Start { id, .. } | Cmd::Stream { id, .. } => {
+                self.rejected_from.get_or_insert(id.0);
+                return Deferred::Dropped;
+            }
+            Cmd::Stop(id) | Cmd::Ramp { id, target: RELEASE_TARGET, .. } => {
+                if self.rejected_from.is_some_and(|first| id.0 >= first)
+                    || self.deferred.iter().any(|c| matches!(c, Cmd::Stop(i) if i == id)
+                        || matches!((&cmd, c), (Cmd::Ramp { .. }, Cmd::Ramp { id: i, .. }) if i == id))
+                {
+                    return Deferred::Dropped;
+                }
+            }
+            Cmd::Silence => {
+                if self.deferred.iter().any(|c| matches!(c, Cmd::Silence)) {
+                    return Deferred::Dropped;
+                }
+            }
+            Cmd::Quality { .. } => {
+                // No intervening starts. A later reopen supersedes the
+                // previous one and takes its sequence number and reverb slot.
+                if let Some(old) = self.deferred.iter_mut().find(|c| matches!(c, Cmd::Quality { .. })) {
+                    *old = cmd;
+                    return Deferred::Replaced;
+                }
+            }
+            _ => return Deferred::Dropped, // stale per-frame parameters
+        }
+        self.deferred.push(cmd);
+        Deferred::Added
+    }
+}
 
 impl Core {
     pub(super) fn apply(&mut self, cmd: Cmd) {
@@ -274,8 +333,30 @@ impl Core {
 
     /// Everything queued so far, in order.
     pub(super) fn drain(&mut self) {
-        while let Some(cmd) = self.rx.pop() {
-            self.apply(cmd);
+        loop {
+            while let Some(cmd) = self.rx.pop() {
+                self.apply(cmd);
+            }
+            let Some(state) = &self.recovery else { return };
+            // Never wait for the producer. Recheck the ring under its lock:
+            // a producer could have filled it again since the last pop.
+            let Ok(mut st) = state.try_lock() else { return };
+            if !st.stalled { return; }
+            if let Some(cmd) = self.rx.pop() {
+                drop(st);
+                self.apply(cmd);
+                continue;
+            }
+            st.stalled = false;
+            st.rejected_from = None;
+            std::mem::swap(&mut st.deferred, &mut self.deferred);
+            drop(st);
+            let mut batch = std::mem::take(&mut self.deferred);
+            for cmd in batch.drain(..) {
+                self.apply(cmd);
+            }
+            self.deferred = batch;
+            return;
         }
     }
 
@@ -296,6 +377,12 @@ impl Core {
     /// the library's rate `[0x6B48DA]` into a buffer of that rate, and from there to the device's
     /// ([`Bridge`]).
     pub(super) fn fill(&mut self, out: &mut [f32], channels: usize, out_rate: f64) {
+        // The callback keeps draining commands and publishing status while
+        // OpenXR is inactive. Freeze the mixer clock, including queued music.
+        if self.focus_paused.load(Ordering::Relaxed) {
+            out.fill(0.0);
+            return;
+        }
         let g = &mut self.shared;
         let mix_rate = g.mix_rate();
         let step = mix_rate as f64 / out_rate;
@@ -326,9 +413,15 @@ impl Tx {
         let lat = Arc::new(Latency { epoch: std::time::Instant::now(), frames: AtomicU64::new(0), at: AtomicU64::new(0) });
         let mut shared = Shared::default();
         shared.reserve_rt();
-        let core = Core { shared, rx, gc: gc_tx, applied: 0, snap: snap.clone(), lat: lat.clone(), device_rate };
-        let state = Mutex::new(TxState { prod, gc, next_id: 0, seq: 0, cfg_rate: None, cfg_quality: None, pending: Vec::with_capacity(256) });
-        let mut tx = Tx { state, snap, lat, bus: [AtomicI8::new(0), AtomicI8::new(0)], offline: None };
+        let nonblocking = !offline && cfg!(target_os = "android") && crate::env_flag("NFS5_VR");
+        let state = Arc::new(Mutex::new(TxState {
+            prod, gc, nonblocking, stalled: false, deferred: Vec::new(), rejected_from: None,
+            next_id: 0, seq: 0, cfg_rate: None, cfg_quality: None, pending: Vec::with_capacity(256),
+        }));
+        let recovery = (nonblocking || cfg!(test)).then(|| state.clone());
+        let focus_paused = Arc::new(AtomicBool::new(false));
+        let core = Core { focus_paused: focus_paused.clone(), shared, rx, recovery, deferred: Vec::new(), gc: gc_tx, applied: 0, snap: snap.clone(), lat: lat.clone(), device_rate };
+        let mut tx = Tx { state, snap, lat, focus_paused, bus: [AtomicI8::new(0), AtomicI8::new(0)], offline: None };
         if offline {
             tx.offline = Some(Mutex::new(Offline { core, n: 0, ticks: 0, written: 0 }));
             return (Arc::new(tx), None);
@@ -337,7 +430,7 @@ impl Tx {
     }
 
     /// Queue `cmd` (and what a status call must know of it until it is applied).
-    pub(super) fn push(&self, st: &mut TxState, cmd: Cmd, pend: Option<Pend>) {
+    pub(super) fn push(&self, st: &mut TxState, cmd: Cmd, pend: Option<Pend>) -> bool {
         // what the callback gave back is freed here, off its thread
         while let Some(old) = st.gc.pop() {
             drop(old);
@@ -345,12 +438,19 @@ impl Tx {
         let mut cmd = cmd;
         let t0 = std::time::Instant::now();
         loop {
-            match st.prod.push(cmd) {
+            match if st.stalled { Err(cmd) } else { st.prod.push(cmd) } {
                 Ok(()) => break,
+                Err(c) if st.nonblocking => {
+                    match st.defer(c) {
+                        Deferred::Added => break,
+                        Deferred::Replaced => return true,
+                        Deferred::Dropped => return false,
+                    }
+                }
                 Err(c) => {
                     if t0.elapsed() > PUSH_WAIT {
                         tracing::warn!("audio command queue full: command dropped");
-                        return;
+                        return false;
                     }
                     cmd = c;
                     std::thread::yield_now();
@@ -367,6 +467,7 @@ impl Tx {
         if let Some(o) = &self.offline {
             o.lock().unwrap().step();
         }
+        true
     }
 
     /// Queue `cmd` for a call that has no handle to give back.
@@ -389,4 +490,98 @@ impl Tx {
         let last = st.pending.iter().rev().map(|(_, p)| *p).find(|p| p.id() == id);
         (last, snap)
     }
+}
+
+#[test]
+fn quest_audio_never_waits_for_a_suspended_mixer() {
+    let (tx, core) = Tx::new(48000, false);
+    let mut core = core.unwrap();
+    let mut st = tx.state.lock().unwrap();
+    st.nonblocking = true;
+    for _ in 0..QUEUE {
+        tx.push(&mut st, Cmd::Silence, None);
+    }
+    let accepted = st.seq;
+    assert_eq!(accepted, QUEUE as u64);
+    tx.push(&mut st, Cmd::Silence, None);
+    assert!(st.stalled);
+    for _ in 0..QUEUE {
+        tx.push(&mut st, Cmd::Silence, None);
+    }
+    assert_eq!(st.seq, accepted + 1);
+    assert_eq!(st.deferred.len(), 1);
+    core.drain(); // the callback never waits for a busy producer
+    assert_eq!(core.applied, accepted);
+    drop(st);
+    core.drain();
+    assert_eq!(core.applied, accepted + 1);
+    let mut st = tx.state.lock().unwrap();
+    tx.push(&mut st, Cmd::Silence, None);
+    assert!(!st.stalled);
+    assert_eq!(st.seq, accepted + 2);
+}
+
+#[test]
+fn quest_loop_stops_on_resume_without_another_game_frame() {
+    let (tx, core) = Tx::new(48000, false);
+    let mut core = core.unwrap();
+    let mut st = tx.state.lock().unwrap();
+    st.nonblocking = true;
+    let id = VoiceId(37);
+    let clip = Arc::new(Clip {
+        samples: vec![100; 5000],
+        loop_range: Some((100, 4000)),
+        priority: 10,
+        ..Default::default()
+    });
+    let start = Cmd::Start {
+        id, clip, volume: 1., word: 4096, bend: 64, pan: 0x4000,
+        looping: true, sel: 0, tabled: false, filter: None,
+    };
+    tx.push(&mut st, start, Some(Pend::Start(id)));
+    core.drain();
+    assert_eq!(core.shared.voices.len(), 1);
+    for _ in 0..QUEUE {
+        tx.push(&mut st, Cmd::Pan { id, pan: 0x4000 }, None);
+    }
+    drop(st);
+    tx.stop(id);
+    tx.stop(id);
+    assert!(matches!(tx.overlay(id).0, Some(Pend::Stop(_))));
+    core.drain();
+    core.publish();
+    assert_eq!(core.applied, tx.state.lock().unwrap().seq);
+    assert!(tx.overlay(id).0.is_none());
+    for _ in 0..30 {
+        core.fill(&mut [0.; 2048], 2, 48000.0);
+    }
+    assert_eq!(core.shared.voices.len(), 0, "loop still active after callback resumed");
+}
+
+#[test]
+fn quest_overflow_keeps_latest_quality_and_rejects_stale_starts() {
+    let (tx, core) = Tx::new(48000, false);
+    let mut core = core.unwrap();
+    let output = AudioOutput { _stream: None, tx: tx.clone(), rate: 48000 };
+    let mut st = tx.state.lock().unwrap();
+    st.nonblocking = true;
+    for _ in 0..QUEUE {
+        tx.push(&mut st, Cmd::Pan { id: VoiceId(7), pan: 0 }, None);
+    }
+    drop(st);
+    assert!(!output.set_audio_quality(1));
+    assert!(output.set_audio_quality(2));
+    assert!(output.set_audio_quality(3));
+    let clip = Arc::new(Clip { samples: vec![0; 500], ..Default::default() });
+    for _ in 0..100 {
+        let id = output.play_word_sel(clip.clone(), 0.5, 4096, 64, 0x4000, true, 0);
+        output.stop(id);
+    }
+    assert_eq!(tx.state.lock().unwrap().deferred.len(), 1);
+    core.drain();
+    assert_eq!(core.applied, QUEUE as u64 + 1);
+    assert_eq!(core.shared.mix_rate, Some(mix_rate(3)));
+    assert_eq!(core.shared.budget, Some(voice_budget(3)));
+    assert!(core.shared.voices.is_empty());
+    assert_eq!(core.applied, tx.state.lock().unwrap().seq);
 }

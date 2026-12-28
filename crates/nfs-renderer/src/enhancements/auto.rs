@@ -77,9 +77,9 @@ fn no_scaling(mut e: Enhancements) -> Enhancements {
     e
 }
 
-/// The full defaults the auto choice can end on: [`Enhancements::all`] without render scale / upscaler.
+/// The platform preset without render scale or an upscaler.
 pub fn auto_full() -> Enhancements {
-    no_scaling(Enhancements::all())
+    no_scaling(Enhancements::preset_defaults())
 }
 
 /// `e` with `step`'s entries raised to its levels (an entry the platform has no backend for is left alone). Raised by the levels'
@@ -207,7 +207,7 @@ impl AutoChooser {
                     self.phase = Phase::Done;
                     return None;
                 };
-                let cand = auto_with(self.chosen, step);
+                let cand = auto_with(self.chosen, step).for_preset();
                 // nothing new, or the full defaults that were measured already and did not fit
                 if cand == self.chosen || (cand == full && !self.skip_full) {
                     i += 1;

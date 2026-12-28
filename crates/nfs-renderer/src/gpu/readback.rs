@@ -9,6 +9,13 @@ impl Core {
     /// Let the surface be copied from, for the lens flare's frame read-back. Off (the default) the
     /// surface is a render attachment alone.
     pub fn set_lens_enabled(&mut self, on: bool) {
+        if crate::quest_active() {
+            // The window is unrelated to the eye buffers. Clear stale probes
+            // between races without changing the Android surface's usage.
+            self.lens.pending.clear();
+            self.lens.done.clear();
+            return;
+        }
         if self.lens.enabled == on {
             return;
         }
@@ -166,6 +173,19 @@ impl Core {
         let depth = self.depth_for(width, height);
         let view = self.res.textures[id.0 as usize].view.clone();
         // the scene's items and lights as they are, its own clear colour replaced and no sprites
+        #[cfg(feature = "quest")]
+        if !scene.sprites.is_empty() && scene.items.is_empty() {
+            // The dashboard paints an opaque backdrop first. No MSAA, lighting or
+            // post processing here, the mesh receives these in the main pass.
+            let mut encoder = self.frame_cmds.take(&self.device);
+            let mut verts = std::mem::take(&mut self.cache.scratch.sprites);
+            let n = self.upload_sprites(&mut encoder, scene, true, width as f32 / height as f32, &mut verts);
+            self.cache.scratch.sprites = verts;
+            self.sprite_pass(&mut encoder, scene, n, &view, &depth);
+            self.frame_cmds.park(encoder);
+            crate::prof::ctx("");
+            return id;
+        }
         let target = self.res.textures[id.0 as usize]._texture.clone();
         // ENHANCEMENT E7: the rear-view mirror (the pass with an opaque clear colour — a front-end car
         // view is a part of the 2D screen and stays as it was) is drawn into a float image and
@@ -201,6 +221,40 @@ impl Core {
     }
 
     pub fn render_to_image(&mut self, scene: &Scene, camera: &Camera, width: u32, height: u32) -> Result<Vec<u8>> {
+        #[cfg(feature = "quest")]
+        if let Some(eyes) = self.preview.take() {
+            // Use two layers and a shared depth buffer as in the real swapchain. Copy
+            // the layers side by side only after both submissions, to catch aliasing.
+            anyhow::ensure!(width >= 2 && width % 2 == 0, "stereo still needs an even width");
+            let w = width / 2;
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("stereo preview"),
+                size: wgpu::Extent3d { width: w, height, depth_or_array_layers: 2 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+            });
+            let depth = self.depth_for(w, height);
+            let image = gfx::texture_2d(&self.device, "stereo pair", width, height, self.config.format,
+                wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            let layers = [0, 1].map(|layer| tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: layer, array_layer_count: Some(1),
+                ..Default::default()
+            }));
+            if std::env::var("NFS5_STEREO_BENCH").as_deref() == Ok("1") {
+                self.bench_pair(scene, eyes, &tex, &layers, &depth)?;
+            }
+            self.encode_pair(scene, eyes, &tex, &layers, &depth);
+            for layer in 0..2 {
+                let mut src = tex.as_image_copy();
+                src.origin.z = layer;
+                let mut dst = image.as_image_copy();
+                dst.origin.x = layer * w;
+                encoder.copy_texture_to_texture(src, dst, wgpu::Extent3d { width: w, height, depth_or_array_layers: 1 });
+            }
+            self.queue.submit([encoder.finish()]);
+            return self.readback(&image, width, height);
+        }
         let target = gfx::texture_2d(&self.device, "offscreen", width, height, self.config.format, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let view = target.create_view(&Default::default());
         let depth = self.depth_for(width, height);

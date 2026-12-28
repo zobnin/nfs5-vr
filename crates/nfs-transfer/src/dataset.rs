@@ -80,6 +80,7 @@ pub trait Source: Send + Sync {
     fn open(&self, file: &SourceFile, offset: u64) -> Result<Box<dyn Read + Send + '_>>;
     /// A short description for messages ("folder /x/y", "ZIP /x/y.zip").
     fn describe(&self) -> String;
+    fn is_disc(&self) -> bool { false }
     fn find(&self, path: &str) -> Option<&SourceFile> {
         self.files().iter().find(|f| f.path.eq_ignore_ascii_case(path))
     }
@@ -182,37 +183,76 @@ pub struct DirSource {
     paths: Vec<PathBuf>,
 }
 
+enum Scan {
+    Discover,
+    Root,
+    Repair,
+}
+
 impl DirSource {
     /// Walks `root` (at most 12 levels, 500 000 entries: a player may pick a big folder by mistake) and finds the set inside.
     pub fn scan(root: &Path) -> Result<Self> {
-        Self::scan_inner(root, false)
+        Self::scan_inner(root, Scan::Discover)
     }
 
     /// Like [`DirSource::scan`] for a folder known to be the game root (what `GamePaths::locate` returns): only its
     /// `GameData`, `FEData` and the optional root files are looked at, never the rest (an install folder may hold a
     /// Wine prefix or a whole Games library).
     pub fn scan_root(root: &Path) -> Result<Self> {
-        Self::scan_inner(root, true)
+        Self::scan_inner(root, Scan::Root)
     }
 
-    fn scan_inner(root: &Path, known_root: bool) -> Result<Self> {
+    /// Only files a receiver needs to copy from the current installation.
+    /// Retain the original indices into paths so these still open the right files.
+    pub(crate) fn supplement<'a>(root: &Path, incoming: impl Iterator<Item = &'a str>) -> Result<Self> {
+        let mut old = Self::scan_inner(root, Scan::Repair)?;
+        let incoming: HashSet<_> = incoming.map(str::to_ascii_lowercase).collect();
+        old.files.retain(|f| !incoming.contains(&f.path.to_ascii_lowercase()));
+        Ok(old)
+    }
+
+    // Discovery can skip inaccessible entries. A repair replaces whole
+    // directories, so an incomplete inventory must abort before staging.
+    fn scan_inner(root: &Path, mode: Scan) -> Result<Self> {
+        let known_root = !matches!(mode, Scan::Discover);
+        let repairing = matches!(mode, Scan::Repair);
         if !root.is_dir() {
             return Err(Error::Invalid(format!("{} is not a folder", root.display())));
+        }
+        if repairing {
+            // Both local imports and Wi-Fi transfers must inventory the restored
+            // tree before deciding which installed files to copy to staging.
+            crate::install::settle_aside(root)?;
         }
         let mut raw = Vec::new();
         let mut paths = Vec::new();
         let mut stack = vec![(root.to_path_buf(), String::new(), 0u32)];
         let mut entries = 0usize;
         while let Some((dir, rel, depth)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten() {
+            let rd = match std::fs::read_dir(&dir) {
+                Err(_) if !repairing => continue,
+                result => result?,
+            };
+            for entry in rd {
+                let e = match entry {
+                    Err(_) if !repairing => continue,
+                    result => result?,
+                };
                 entries += 1;
                 if entries > 500_000 {
                     return Err(Error::Invalid(format!("{} holds too many files: pick the folder of the game itself", root.display())));
                 }
-                let Ok(name) = e.file_name().into_string() else { continue };
+                let Ok(name) = e.file_name().into_string() else {
+                    if repairing && depth != 0 {
+                        return Err(Error::Invalid(format!("cannot preserve file name in {}", dir.display())));
+                    }
+                    continue;
+                };
                 let rel2 = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-                let Ok(ft) = e.file_type() else { continue };
+                let ft = match e.file_type() {
+                    Err(_) if !repairing => continue,
+                    result => result?,
+                };
                 if known_root && depth == 0 {
                     let n = rel2.as_str();
                     let wanted = if ft.is_dir() { TOP_DIRS.iter().any(|t| t.eq_ignore_ascii_case(n)) } else { OPTIONAL_ROOT_FILES.iter().any(|t| t.eq_ignore_ascii_case(n)) };
@@ -223,8 +263,14 @@ impl DirSource {
                 if ft.is_dir() {
                     if depth < 12 {
                         stack.push((e.path(), rel2, depth + 1));
+                    } else if repairing {
+                        return Err(Error::Invalid(format!("cannot preserve folder deeper than 12 levels: {rel2}")));
                     }
-                } else if let Ok(md) = std::fs::metadata(e.path()) {
+                } else {
+                    let md = match std::fs::metadata(e.path()) {
+                        Err(_) if !repairing => continue,
+                        result => result?,
+                    };
                     // a symlink to a file counts as the file
                     if md.is_file() {
                         raw.push((rel2, md.len(), paths.len()));
@@ -255,6 +301,66 @@ impl Source for DirSource {
     }
 }
 
+/// Installations may include newer patches and a translation, while a retail
+/// disc can supply missing movies and history. The incoming source must stand
+/// on its own. A damaged installation can still supply intact files.
+pub fn with_installed(source: Box<dyn Source>, root: &Path) -> Result<Box<dyn Source>> {
+    if !root.is_dir() || !validate(&*source).is_ok() {
+        return Ok(source);
+    }
+    let old = DirSource::scan_inner(root, Scan::Repair)?;
+    // A disc fills gaps and replaces individually broken samples. Keep an
+    // unrepairable sample in the set so validation fails before the swap.
+    let mut replace = HashSet::new();
+    if source.is_disc() {
+        for &(path, magic, min) in REQUIRED.iter().chain([&CHAPTER]) {
+            if let Some(file) = old.find(path)
+                && source.find(path).is_some()
+                && check_sample(&old, file, magic, min).is_err()
+            {
+                replace.insert(file.idx);
+            }
+        }
+    }
+    // A selected install/ZIP wins conflicts, including over a partial install.
+    let old: Box<dyn Source> = Box::new(old);
+    let sources = if source.is_disc() { [old, source] } else { [source, old] };
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for (side, src) in sources.iter().enumerate() {
+        for (index, file) in src.files().iter().enumerate() {
+            if side == 0 && replace.contains(&file.idx) {
+                continue;
+            }
+            if seen.insert(file.path.to_ascii_lowercase()) {
+                files.push(SourceFile { idx: entries.len(), ..file.clone() });
+                entries.push((side, index));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Box::new(Combined { sources, files, entries }))
+}
+
+struct Combined {
+    sources: [Box<dyn Source>; 2],
+    files: Vec<SourceFile>,
+    entries: Vec<(usize, usize)>,
+}
+
+impl Source for Combined {
+    fn files(&self) -> &[SourceFile] { &self.files }
+    fn open(&self, file: &SourceFile, offset: u64) -> Result<Box<dyn Read + Send + '_>> {
+        let (side, index) = self.entries[file.idx];
+        let source = &self.sources[side];
+        source.open(&source.files()[index], offset)
+    }
+    fn describe(&self) -> String {
+        format!("{} + {}", self.sources[0].describe(), self.sources[1].describe())
+    }
+}
+
 /// Opens whatever the player picked: a folder, a `.zip`, or an ISO image (anything else is tried as an ISO).
 pub fn open_any(path: &Path) -> Result<Box<dyn Source>> {
     if path.is_dir() {
@@ -278,7 +384,7 @@ pub fn open_file(f: std::fs::File, label: &Path) -> Result<Box<dyn Source>> {
         Ok(s) => Ok(Box::new(s)),
         Err(Error::Unsupported(m)) => Err(Error::Unsupported(m)),
         Err(_) => Err(Error::Unsupported(format!(
-            "{} is neither a folder, a ZIP nor an ISO9660 disc image (a CUE/BIN, NRG, MDF or compressed image has to be converted to ISO first)",
+            "{} is not a game folder, ZIP, ISO or raw data track. For BIN/CUE select the BIN file. Extract RAR archives first.",
             label.display()
         ))),
     }
@@ -327,7 +433,6 @@ const REQUIRED: &[(&str, Magic, u64)] = &[
     ("FEData/Data/NFS5.CRP", Magic::None, 1000),
     ("FEData/Locale/festrings.loc", Magic::Bytes(b"LOCH"), 1000),
     ("FEData/Layouts/Audio.lay", Magic::None, 16),
-    ("FEData/Movies/ch1.mad", Magic::Bytes(b"MADk"), 1000),
 ];
 
 /// The retail file counts of the sub-folders (`GameData/Music` and `Speech` hold the two big files each); a folder
@@ -422,6 +527,19 @@ fn sha256_of(src: &dyn Source, f: &SourceFile) -> Result<String> {
     Ok(crate::hex(&h))
 }
 
+const CHAPTER: (&str, Magic, u64) = ("FEData/Movies/ch1.mad", Magic::Bytes(b"MADk"), 1000);
+
+fn check_sample(src: &dyn Source, f: &SourceFile, magic: Magic, min: u64) -> std::result::Result<(), String> {
+    if f.size < min {
+        return Err(format!("{} is too small ({} bytes): a broken copy?", f.path, f.size));
+    }
+    match read_head(src, f, 8) {
+        Ok(head) if magic.ok(&head) => Ok(()),
+        Ok(_) => Err(format!("{} does not look like the original's file (a broken copy?)", f.path)),
+        Err(e) => Err(format!("{} cannot be read: {e}", f.path)),
+    }
+}
+
 /// Checks a set before it is installed (and the staging tree after the receiver wrote it): the key files are there,
 /// non-trivial and begin like the format says, the folders are about as full as the retail ones. Reads a few KB plus
 /// the few files of the variant check (about 0.9 MB), never the whole set. Source errors are reported as errors, not returned.
@@ -437,24 +555,21 @@ pub fn validate(src: &dyn Source) -> Report {
             r.errors.push(format!("the {t} folder is missing"));
         }
     }
-    for (path, magic, min) in REQUIRED {
+    // Trimmed installations may omit the chapter videos. Count missing movies in the
+    // folder warnings below, but still check the sample movie if it was supplied.
+    let present = src.find(CHAPTER.0).map(|_| &CHAPTER);
+    for &(path, magic, min) in REQUIRED.iter().chain(present) {
         let Some(f) = src.find(path) else {
             r.errors.push(format!("missing {path}"));
             continue;
         };
-        if f.size < *min {
-            r.errors.push(format!("{path} is too small ({} bytes): a broken copy?", f.size));
-            continue;
-        }
-        match read_head(src, f, 8) {
-            Ok(head) if magic.ok(&head) => {}
-            Ok(_) => r.errors.push(format!("{path} does not look like the original's file (a broken copy?)")),
-            Err(e) => r.errors.push(format!("{path} cannot be read: {e}")),
+        if let Err(error) = check_sample(src, f, magic, min) {
+            r.errors.push(error);
         }
     }
     for (dir, expected) in EXPECTED_DIR_FILES {
         let prefix = format!("{dir}/");
-        let n = src.files().iter().filter(|f| f.path.len() > prefix.len() && f.path[..prefix.len()].eq_ignore_ascii_case(&prefix)).count();
+        let n = src.files().iter().filter(|f| f.path.len() > prefix.len() && f.path.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(&prefix))).count();
         if n * 10 < expected * 7 {
             r.warnings.push(format!("{dir} holds {n} files, a complete game has about {expected}"));
         }

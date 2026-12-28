@@ -152,7 +152,7 @@ impl CarModel {
                             // a page of this instance's own (a damage decal page): a copy of the HD base page
                             if let Some(Some(pg)) = nh.pages.get(i).filter(|p| p.as_ref().is_some_and(|p| !p.rgba.is_empty())) {
                                 let alpha = nfs_renderer::MipAlpha::for_texture(!(pg.is_window || pg.is_alpha));
-                                let id = r.upload_texture_generated(pg.width, pg.height, &pg.rgba, alpha);
+                                let id = upload_car_page(r, pg, true, alpha);
                                 r.set_texture_twin(base, Some(id));
                                 *slot = Some(id);
                             }
@@ -236,5 +236,6 @@ impl CarModel {
         }
         // the new twins start pristine: the next `update_damage` redraws the crush / decals of every damaged zone on them
         self.damage_shown = [0.0; 10];
+        self.decal_damage = None;
     }
 }

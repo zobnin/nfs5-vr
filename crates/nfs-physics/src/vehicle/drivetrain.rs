@@ -100,11 +100,12 @@ impl Vehicle {
         // exit above, whose `jmp 0x49E006` (0x49DD78) jumps over it, so a dead car's wheel stays
         // where it was. An AI-driven car (`car+0xDA8`, 0x49DF88) takes the **mean** of the request
         // and the current value, `(0xD90 + 0xD94) / 2` truncated (cdq/sub/sar, 0x49DF98…0x49DF9F);
-        // a human one ramps by at most 12 a tick, 18 under `RALLY` or `.TINYCAR`.
-        // *(Until the audit of 2026-09-26 every car ramped, AI included, and before the exit.)*
-        // Not carried: car-info `+0x14 == 0`'s direct copy for a human car (0x49DFAD).
+        // 0x49DFA7: a human axis (.RAMPS == 0) copies the request directly. A key ramps
+        // by at most 12 a tick, 18 under RALLY or .TINYCAR.
         if self.ai_driven {
             self.steer = (self.steer_target + self.steer) / 2;
+        } else if self.direct_steering {
+            self.steer = self.steer_target;
         } else {
             let d = self.steer_target - self.steer;
             let ramp = if self.rally || self.tiny { 18 } else { 12 };
@@ -136,7 +137,7 @@ impl Vehicle {
                     // `redline · specs[0x170 + 4g]` is below the forward speed `car+0xD60`, else 1st
                     let mut pick = 2;
                     for k in 2..specs.gear_slots {
-                        if specs.redline * specs.mps_per_rpm[k] < self.v_local.z {
+                        if f64::from(specs.redline) * f64::from(specs.mps_per_rpm[k]) < f64::from(self.v_local.z) {
                             pick = k;
                         }
                     }
@@ -174,9 +175,8 @@ impl Vehicle {
             return;
         }
         // `|car+0x35C| < [0x5B23F4]` = 0.2 (0x49DE2C…0x49DE52 and again 0x49DE7E…0x49DEA4): the
-        // world estimate [`Self::horizontal_speed`], not the physics-frame `vL`. *(Corrected
-        // 2026-09-26: the port took the same estimate of `car+0xD58` / `+0xD60`.)*
-        let stopped = self.horizontal_speed() < 0.2;
+        // last ground pass's stored speed, even if an impulse has since changed the velocity.
+        let stopped = self.speed_est.abs() < 0.2;
         if stopped && self.brake_raw > 0x80 && self.throttle_raw == 0 && self.gear > 1 && !self.reverse_latch {
             self.requested_gear = 0;
             self.reverse_latch = true;
@@ -210,25 +210,28 @@ impl Vehicle {
     /// the upshift below it, shifted up at `now >= up`, measured `|vL.z|` of the physics frame,
     /// wrote `D81` on the kick-down and built `up` as `redline · (0.9 + 0.1·r01)`.)*
     pub(super) fn auto_shift(&mut self, specs: &CarSpecs) {
-        let r = self.rand16() as f32;
-        let up = r * 0.1 * specs.redline * 1.525_878_9e-5 + specs.redline * 0.9;
-        let down = specs.redline * 0.8;
+        let r = f64::from(self.rand16());
+        let redline = f64::from(specs.redline);
+        let up = (r * f64::from(0.1f32) * redline / 65536.0 + redline * f64::from(0.9f32)) as f32;
+        let down = f64::from(specs.redline * 0.8);
         let g = self.gear;
         if g < 2 {
             return;
         }
         let dc0 = self.slip_tangent.abs();
-        let top = if specs.mps_per_rpm[specs.gear_slots - 2] * specs.redline > specs.top_speed {
+        let top = if f64::from(specs.mps_per_rpm[specs.gear_slots - 2]) * redline > f64::from(specs.top_speed) {
             specs.gear_slots - 2
         } else {
             specs.gear_slots - 1
         };
         let up_to = if g < top { g + 1 } else { g };
         let down_to = if g > 2 { g - 1 } else { g };
-        let s = if self.v_local.z < 0.0 { -self.horizontal_speed() } else { self.horizontal_speed() };
-        let x = s * specs.ratio_rpm_per_mps[g];
-        let now = if x * 1.2 > self.rpm { self.rpm } else { x };
-        let xd = s * specs.ratio_rpm_per_mps[down_to];
+        let s = f64::from(if self.v_local.z < 0.0 { -self.speed_est } else { self.speed_est });
+        // 0x49DC01 stores a copy of x. Both the rpm gate and the lower-gear test use
+        // the unrounded products still on the x87 stack.
+        let x = s * f64::from(specs.ratio_rpm_per_mps[g]);
+        let now = if x * f64::from(1.2f32) > f64::from(self.rpm) { self.rpm } else { x as f32 };
+        let xd = s * f64::from(specs.ratio_rpm_per_mps[down_to]);
         if self.throttle <= 0.5 && now.abs() <= specs.redline {
             if xd < down && down_to > 1 && dc0 < 0.1 && down_to != g {
                 self.downshift_blip = true;
@@ -265,18 +268,20 @@ impl Vehicle {
     /// the smaller of the two.)* Nothing in the drive path reads it; its consumers are the
     /// turbo sound (0x4AA72E) and the bleed-off at 0x49F075.
     pub(super) fn boost_update(&mut self, specs: &CarSpecs) {
+        let redline = f64::from(specs.redline);
         let (lo, hi) = match specs.induction {
-            1 => (specs.redline * 0.25, specs.redline * 0.5),
-            2 => (specs.redline * (1.0 / 6.0), specs.redline * (2.0 / 3.0)),
+            1 => (redline * 0.25, redline * 0.5),
+            2 => (redline * f64::from(x87::ONE_SIXTH_F32), redline * f64::from(2.0f32 / 3.0)),
             _ => return,
         };
-        let x = self.rpm - lo;
+        let x = f64::from(self.rpm) - lo;
         let q = if x <= 0.0 { 0.0 } else { (x / (hi - lo)).min(1.0) };
         let mut cap = self.rpm / specs.redline * 0.5;
         if specs.induction == 1 {
             cap *= self.throttle;
         }
-        let goal = (q * self.throttle).max(cap);
+        // 0x49E752…0x49E794 spills the cap to f32, but keeps q wide through the multiply.
+        let goal = ((q * f64::from(self.throttle)) as f32).max(cap);
         if self.shift_timer > 0 {
             return;
         }

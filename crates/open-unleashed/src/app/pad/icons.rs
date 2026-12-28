@@ -19,6 +19,7 @@ impl App {
     /// The kind of pad to show icons for: `NFS_PAD_KIND` (test glue: as if such a pad were connected), else the
     /// standard pad that sent the latest input (the first one before any input).
     pub(crate) fn pad_kind_now(&self) -> Option<PadKind> {
+        if nfs_renderer::quest_active() { return Some(PadKind::Quest); }
         nfs_game::config::cfg().nfs_pad_kind.as_str().and_then(PadKind::from_name).or_else(|| self.gamepads.pad_kind())
     }
 
@@ -57,16 +58,24 @@ impl App {
         }
         let can_play = self.fe.layout_preview.as_ref().is_some_and(|l| l.can_play());
         let mut out = Vec::new();
-        for (name, glyph) in [
-            ("ID_BACKBUTTON", Glyph::Face(1)),
-            ("ID_PLAYGAMEBUTTON", Glyph::Start),
-            ("ID_OPTIONSBUTTON", Glyph::Face(2)),
-            ("ID_EXITBUTTON", Glyph::View),
-        ] {
+        for (name, glyph) in bar_buttons(icons.kind) {
             if name == "ID_PLAYGAMEBUTTON" && !can_play {
                 continue;
             }
             let Some((x, _, w, _)) = bar.live_widget_rect(name) else { continue };
+            // On Touch replace the artwork inside the bar (notably the red X for Exit).
+            // X is a real button and recentres the view. Race has no original icon.
+            if icons.kind == PadKind::Quest && name != "ID_PLAYGAMEBUTTON" {
+                let width = if name == "ID_BACKBUTTON" { 22.0 } else { 25.0 };
+                let (pos, size) = design_place(aspect, x, FE_BAR_MID - 11.0, width, 22.0);
+                out.push(Sprite {
+                    texture: bar.white_texture(), color: [0.0, 0.0, 0.0, 1.0],
+                    uv_min: [0.0; 2], uv_max: [1.0; 2], ..icons.sprite(glyph, pos, size)
+                });
+                let (pos, size) = design_place(aspect, x + (width - 20.0) * 0.5, FE_BAR_MID - 10.0, 20.0, 20.0);
+                out.push(icons.sprite(glyph, pos, size));
+                continue;
+            }
             // before its button; the back button starts at the screen's left edge, so on a 4:3 window (no pillar
             // box to stand in) its icon goes after the caption instead
             let before = x - FE_GAP - FE_ICON;
@@ -76,4 +85,21 @@ impl App {
         }
         out
     }
+}
+
+fn bar_buttons(kind: PadKind) -> [(&'static str, Glyph); 4] {
+    let quest = kind == PadKind::Quest;
+    [
+        ("ID_BACKBUTTON", Glyph::Face(1)),
+        ("ID_PLAYGAMEBUTTON", if quest { Glyph::Face(2) } else { Glyph::Start }),
+        ("ID_OPTIONSBUTTON", if quest { Glyph::View } else { Glyph::Face(2) }),
+        ("ID_EXITBUTTON", if quest { Glyph::Start } else { Glyph::View }),
+    ]
+}
+
+#[test]
+fn quest_bar_shows_back_race_trigger_and_menu() {
+    assert_eq!(bar_buttons(PadKind::Quest).map(|(_, g)| g),
+        [Glyph::Face(1), Glyph::Face(2), Glyph::View, Glyph::Start]);
+    assert_eq!(bar_buttons(PadKind::Xbox)[1].1, Glyph::Start);
 }

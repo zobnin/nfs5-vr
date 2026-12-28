@@ -24,6 +24,14 @@ impl App {
         if self.fe_input_swallowed() {
             return true;
         }
+        if let Some((d, _)) = &self.fe.dialog {
+            if d.up {
+                self.pad_dialog_key(key);
+            }
+            return true;
+        }
+        #[cfg(feature = "quest")]
+        if self.quest_control_key(key) { return true; }
         // the colour editor is up (PAD-SLIDERS): the d-pad moves the picked point over the wheel — Left / Right the hue,
         // Up / Down the saturation, a thirty-second of the wheel a press —, the shoulders the brightness (a twentieth of
         // the ramp), as the pointer's drag does it (`picker_press`'s tail: the well is written, the accessor told);
@@ -59,13 +67,8 @@ impl App {
             return true;
         }
         // the older Enter (the mouse's release on a button, `goto:`) is not the pad's
-        if key == MenuKey::Enter && self.fe.pad_target.is_none() && !self.fe.dialog.as_ref().is_some_and(|(d, _)| !d.gone()) {
+        if key == MenuKey::Enter && self.fe.pad_target.is_none() {
             return false;
-        }
-        // a dialog is up: its buttons are all there is
-        if self.fe.dialog.as_ref().is_some_and(|(d, _)| !d.gone()) {
-            self.pad_dialog_key(key);
-            return true;
         }
         // PAD-SLIDERS: on a widget a drag sets, Left / Right adjust its value
         if matches!(key, MenuKey::Left | MenuKey::Right)
@@ -194,7 +197,13 @@ impl App {
     /// The right stick's row in the list or open drop-down the pad stands in (ISS8-LISTPAGE): a row step that stops at the
     /// ends; held, it repeats fast (`MenuHold::FAST_EVERY`).
     fn pad_scroll(&mut self, dir: PadDir) {
-        if self.pad_in_rows().is_some() {
+        // A tracked ray restores the pointer every frame. Move the list
+        // underneath it without aiming at or selecting a different item.
+        if nfs_renderer::quest_active() && self.fe.pad_target.is_none() {
+            if !self.fe.mouse_down && let Some(l) = self.fe.layout_preview.as_mut() {
+                l.scroll_at_cursor(if dir == PadDir::Up { -1 } else { 1 });
+            }
+        } else if self.pad_in_rows().is_some() {
             self.pad_move(dir, true);
         }
     }
@@ -530,6 +539,19 @@ impl App {
             return;
         }
         let want = tabs[to as usize];
+        // The geometric centre of a slanted Options tab can be outside its hit mask.
+        // A Touch grip already identifies the exact tab, so select that widget directly.
+        if nfs_renderer::quest_active() {
+            if let (Some(l), Some(r)) = (self.fe.layout_preview.as_mut(), self.renderer.as_mut())
+                && l.tab_click(r, &self.paths, want)
+            {
+                l.finish_tab_change();
+                self.fe.pad_target = Some((want, 0));
+                self.bind_screen_widgets();
+                self.fe_sound(5);
+            }
+            return;
+        }
         if let Some(t) = l.pad_targets().into_iter().find(|t| t.index == want) {
             self.pad_click(&t, event_loop);
         }
@@ -605,26 +627,25 @@ impl App {
         // this port does not model (§4.110).
         // the move event is 0x4D2850's to drop as well: while it does, only the cursor
         // sprite follows the device (0x4D32DB); the widgets keep the pointer they had
-        if self.fe_input_swallowed() {
+        let swallowed = self.fe_input_swallowed();
+        if swallowed || self.fe.dialog.is_some() {
             let at = self.fe.cursor;
-            if let Some(l) = self.fe.layout_preview.as_mut() {
+            for l in [&mut self.fe.layout_preview, &mut self.fe.layout_bottom].into_iter().flatten() {
                 l.set_pointer(at);
             }
-            if let Some(b) = self.fe.layout_bottom.as_mut() {
-                b.set_pointer(at);
+            if !swallowed && let Some((d, _)) = self.fe.dialog.as_mut() && d.up
+                && let Some((cx, cy)) = at
+                && let Some(l) = self.fe.layout_preview.as_ref().or(self.fe.layout_bottom.as_ref())
+            {
+                let th = l.dialog_text_height(&d.text);
+                for sound in d.pointer(cx, cy, th) {
+                    self.fe_sound(sound as usize);
+                }
             }
             return;
         }
         if let (Some(l), Some((cx, cy))) = (self.fe.layout_preview.as_mut(), self.fe.cursor) {
             l.set_cursor(Some((cx, cy)));
-        }
-        // a dialog's buttons take the pointer too (slot 8, 0x515060)
-        if let (Some((d, _)), Some((cx, cy)), Some(l)) = (self.fe.dialog.as_mut(), self.fe.cursor, self.fe.layout_preview.as_ref().or(self.fe.layout_bottom.as_ref())) {
-            let th = l.dialog_text_height(&d.text);
-            let sounds = d.pointer(cx, cy, th);
-            for s in sounds {
-                self.fe_sound(s as usize);
-            }
         }
         let now = self.fe.layout_preview.as_ref().and_then(|l| l.hovered());
         if now != self.fe.last_hover {

@@ -156,6 +156,7 @@ impl App {
             let mut draws = std::mem::take(&mut sc.mirror_draws);
             draws.clear();
             world.article_draws_into(&cull, &mut draws);
+            Self::select_track_detail(&mut draws, nfs_renderer::quest_active());
             world.track_draw_lists_into(&draws, eye, &mut sc.mirror_lists);
             nfs_renderer::sort_order(&sc.mirror_lists.near, false, &mut sc.order);
             sc.mirror_merged.clear();
@@ -173,7 +174,8 @@ impl App {
             let mut flares = std::mem::take(&mut self.scratch.effects);
             flares.clear();
             let saved = std::mem::replace(&mut self.camera, cam);
-            self.flare_items(&mut flares, forward, right, right.cross(forward).normalize_or_zero(), &self.scratch.mirror_draws);
+            let view = EffectView { forward, right, up: right.cross(forward).normalize_or_zero(), seat: None };
+            self.flare_items(&mut flares, view, &self.scratch.mirror_draws);
             self.camera = saved;
             items.extend_from_slice(&flares);
             flares.clear();

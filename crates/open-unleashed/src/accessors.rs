@@ -776,6 +776,10 @@ impl App {
     }
 
     fn other_accessor(&self, base: &str, modifier: &str) -> Option<String> {
+        #[cfg(feature = "quest")]
+        if let Some((rows, at)) = self.quest_display_rows(base) {
+            return rows.into_iter().nth(at);
+        }
         let career = self.career.as_ref();
         Some(match base {
             "Showcase.Text" => self.showcase_text(modifier.parse::<usize>().ok()?)?,

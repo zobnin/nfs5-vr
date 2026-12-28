@@ -7,6 +7,7 @@ pub use live::*;
 
 mod morph;
 use morph::*;
+mod instruments;
 
 /// GPU-resident car model at one LOD, split into body parts (with their pivots applied) and
 /// wheels (kept separate so they can spin/steer). Model space (RE/notes/car-model.md §3) is
@@ -140,6 +141,9 @@ pub struct CarModel {
     /// `R3DCar+0x6A8`: the ten zone values ([`zone_damage`]) the car was last brought up to date
     /// with — 0x438230 compares them exactly every frame (0x438240…0x438259)
     damage_shown: [f32; 10],
+    /// Raw inputs of the last page composition. The driver view caps some
+    /// zones for deformation but their decals still use the raw values.
+    decal_damage: Option<[f32; 10]>,
     /// the meshes 0x43E390 crushes: every part of an article with `Base+78 & 8` and a `dz` part
     deform: Vec<DeformPart>,
     /// ENHANCEMENT ENH-LIVETEX: the E41 HD pages and the E42 refined meshes kept NEXT TO the originals above (the model's own ids are always
@@ -1136,6 +1140,20 @@ fn crush_meshes(
         Some((nfs_assets::mesh::car_article_meshes(dg, l, &mut sk), nfs_assets::mesh::car_article_meshes(&gz, l, &mut sk)))
 }
 
+/// Quest car samplers clamp to mip 0, including with anisotropy enabled.
+/// Keep the full page but skip allocating and regenerating unused levels on
+/// every impact. Track samplers have their own mip policy.
+fn upload_car_page(
+    r: &mut Renderer, page: &nfs_assets::car::TexturePage, hd: bool, alpha: nfs_renderer::MipAlpha,
+) -> nfs_renderer::TextureId {
+    let rgba = if hd { std::borrow::Cow::Borrowed(page.rgba.as_slice()) } else { page.cache_rgba() };
+    if nfs_renderer::quest_active() {
+        r.upload_texture_mips(page.width, page.height, &[rgba.into_owned()])
+    } else {
+        r.upload_texture_generated(page.width, page.height, &rgba, alpha)
+    }
+}
+
 /// A race car's pixel pages are read only for the pages a damage patch lands on
 /// ([`CarModel::update_damage`], [`CarModel::instantiate`]); `blit_page` is the front-end rooms' —
 /// so in a race the other pages' pixels (on the GPU already) are not kept, in the model or in every
@@ -1311,6 +1329,7 @@ mod e8_tests {
 
 /// What the per-article loop of [`CarModel::upload_with_env`] collects.
 struct CarAccum {
+    instruments: instruments::Mounts,
     lists: CarParts,
     skipped: usize,
     min: Vec3,
@@ -1336,6 +1355,7 @@ struct CarAccum {
 impl Default for CarAccum {
     fn default() -> Self {
         Self {
+            instruments: instruments::Mounts::default(),
             lists: CarParts::default(),
             skipped: 0,
             min: Vec3::splat(f32::MAX),
@@ -1367,6 +1387,13 @@ struct ArticleCtx<'a> {
     anim: usize,
     animated: bool,
     damage_geometry: Option<nfs_formats::crp::ArticleGeometry>,
+    quest_race: bool,
+}
+
+// Quest races use class 0 and maximum car detail in all views. Keep the
+// aerial fallback (aerial_from) and the front end's separate LOD passes.
+fn needs_crush_geometry(quest_race: bool, ty: u8, lod: u8) -> bool {
+    !quest_race || lod == 1 || ty == 0x3A
 }
 
 impl CarAccum {
@@ -1426,7 +1453,8 @@ impl CarAccum {
         // Every LOD the article has primitives in: the car draw 0x444E00 takes each pass from
         // its own LOD object (`CarPass`). (history: `game-history.md` §10.7)
         let lods: std::collections::BTreeSet<u8> = g.primitives.iter().map(|p| p.lod).filter(|l| (1..=7).contains(l)).collect();
-        let ctx = ArticleCtx { ai, a, g, ty, is_wheel, anim, animated, damage_geometry };
+        let quest_race = !style.front_end && nfs_renderer::quest_active();
+        let ctx = ArticleCtx { ai, a, g, ty, is_wheel, anim, animated, damage_geometry, quest_race };
         for l in lods {
             self.add_article_lod(r, mats, car, lod, &ctx, l);
         }
@@ -1436,9 +1464,9 @@ impl CarAccum {
     /// One LOD of one article: its meshes uploaded, the morph / crush data, and the part filed as a
     /// wheel or a body part.
     fn add_article_lod(&mut self, r: &mut Renderer, mats: &mut MaterialCache, car: &CarAssets, lod: u8, c: &ArticleCtx, l: u8) {
-        let ArticleCtx { ai, a, g, ty, is_wheel, anim, animated, damage_geometry } = c;
+        let ArticleCtx { ai, a, g, ty, is_wheel, anim, animated, damage_geometry, quest_race } = c;
         let (ai, ty, is_wheel, anim, animated) = (*ai, *ty, *is_wheel, *anim, *animated);
-        let Self { lists, skipped, min, max, morph, anim_length, wheel_radius, half_track, deform, e42, round_static, round_deform, round_stats, twins_only, placeholder_n, .. } = self;
+        let Self { lists, skipped, min, max, morph, anim_length, wheel_radius, half_track, deform, e42, round_static, round_deform, round_stats, twins_only, placeholder_n, instruments, .. } = self;
         let (e42, twins_only) = (*e42, *twins_only);
 
         // 0x43C8F8: the part's `"tr"` + the LOD, **no fallback** — without one the part
@@ -1483,7 +1511,9 @@ impl CarAccum {
         // the crush vectors and zones laid out as the meshes are: the damage geometry, and
         // the geometry with each vertex's position replaced by its zone (the `dz` lists
         // index the whole `vt#lod`, a primitive's window starting at `vt_first`)
-        let crush = damage_geometry.as_ref().and_then(|dg| crush_meshes(car, a, &g, dg, l));
+        let crush = damage_geometry.as_ref()
+            .filter(|_| needs_crush_geometry(*quest_race, ty, l))
+            .and_then(|dg| crush_meshes(car, a, &g, dg, l));
         let mut parts = Vec::new();
         let mut part_channels: Vec<u8> = Vec::new();
         let mut part_half: Vec<f32> = Vec::new();
@@ -1519,6 +1549,12 @@ impl CarAccum {
             {
                 crush_streams = Some((d.mesh.vertices.iter().map(|v| v.position).collect(), z.mesh.vertices.iter().map(|v| v.position[0] as u8).collect()));
             }
+            // Only the uploaded cockpit copy changes. Keep the source bounds and physics intact.
+            let local = if l == 1 && !instruments.is_empty() {
+                instruments.fit(&g.name, rot_channel, &mut mesh, local)
+            } else {
+                local
+            };
             // ENHANCEMENT E42 «скругление деталей»: a render-only copy of a round part, made AFTER the measurements above
             // (the box, the tyre radius: the simulation reads the original), uploaded as the original's TWIN (ENH-LIVETEX: the
             // original mesh is uploaded as master does and drawn while E42 is off). A wheel's circle is resampled
@@ -1714,7 +1750,7 @@ impl CarModel {
         let page_alpha = |p: &nfs_assets::car::TexturePage| nfs_renderer::MipAlpha::for_texture(!(p.is_window || p.is_alpha));
         // ENHANCEMENT ENH-LIVELEAK: a twins-only build uploads no original page (the model it is for has its own); the ids are placeholders
         let twins_only = want.twins_only;
-        let page_tex: Vec<(nfs_renderer::TextureId, bool)> = pages.iter().map(|p| (if twins_only { nfs_renderer::TextureId::default() } else { r.upload_texture_generated(p.width, p.height, &p.cache_rgba(), page_alpha(p)) }, p.is_window || p.is_alpha)).collect();
+        let page_tex: Vec<(nfs_renderer::TextureId, bool)> = pages.iter().map(|p| (if twins_only { nfs_renderer::TextureId::default() } else { upload_car_page(r, p, false, page_alpha(p)) }, p.is_window || p.is_alpha)).collect();
         // ENHANCEMENT ENH-LIVELEAK: the HD pages are uploaded as one batch (their mip chains are built on worker threads, the ids come back in
         // the order given - the same ids the page-by-page upload took)
         let hd_tex: Vec<Option<nfs_renderer::TextureId>> = {
@@ -1723,7 +1759,7 @@ impl CarModel {
                 .iter()
                 .map(|&i| {
                     let p = hd_pages[i].as_ref().expect("listed");
-                    (p.width, p.height, std::slice::from_ref(&p.rgba), Some(page_alpha(p)))
+                    (p.width, p.height, std::slice::from_ref(&p.rgba), (!nfs_renderer::quest_active()).then(|| page_alpha(p)))
                 })
                 .collect();
             let ids = r.upload_textures_gen(&items);
@@ -1754,6 +1790,9 @@ impl CarModel {
         let arts = car.crp.articles(&car.crp_data)?;
         // ENHANCEMENT E42: the level (0 off); ENHANCEMENT ENH-LIVELEAK: a twins-only build
         let mut acc = CarAccum { e42: want.e42, twins_only, ..CarAccum::default() };
+        if nfs_renderer::quest_active() {
+            acc.instruments = instruments::Mounts::read(car, &style, &arts);
+        }
         for (ai, a) in arts.iter().enumerate() {
             acc.add_article(r, &mut mats, car, &style, lod, ai, a)?;
         }
@@ -1825,6 +1864,7 @@ impl CarModel {
             damage_patches,
             page_textures,
             damage_shown: [0.0; 10],
+            decal_damage: Some([0.0; 10]),
             deform,
             live: LiveTwins {
                 hd_tried: nfs_assets::hdpack::scale_of_level(want.e41).unwrap_or(0),
@@ -1909,7 +1949,7 @@ impl CarModel {
                 let (Some(base), Some(&old_tex)) = (c.damage_pages.get(page_index), c.page_textures.get(page_index)) else { continue };
                 // ENHANCEMENT E2: as the first upload of the page (the page's kind is not kept; `Test(10)`
                 // is the car pages' draw state, a blended page's alpha is only rarely under 11)
-                let new_tex = r.upload_texture_generated(base.width, base.height, &base.cache_rgba(), nfs_renderer::MipAlpha::for_texture(true));
+                let new_tex = upload_car_page(r, base, false, nfs_renderer::MipAlpha::for_texture(true));
                 c.page_textures[page_index] = new_tex;
                 tex_remap.insert(old_tex, new_tex);
                 // ENHANCEMENT ENH-LIVETEX: and the HD twin of the page, pristine too
@@ -1918,7 +1958,7 @@ impl CarModel {
                     && !hp.rgba.is_empty()
                 {
                     let alpha = nfs_renderer::MipAlpha::for_texture(!(hp.is_window || hp.is_alpha));
-                    let twin = r.upload_texture_generated(hp.width, hp.height, &hp.rgba, alpha);
+                    let twin = upload_car_page(r, hp, true, alpha);
                     r.set_texture_twin(new_tex, Some(twin));
                     hd.tex[page_index] = Some(twin);
                 }
@@ -1952,6 +1992,7 @@ impl CarModel {
         // this instance starts with no damage shown yet, matching a just-uploaded model — the
         // next `update_damage` call (before this instance's own `draw_items`) fills it in
         c.damage_shown = [0.0; 10];
+        c.decal_damage = Some([0.0; 10]);
         c
     }
 
@@ -1975,6 +2016,7 @@ impl CarModel {
     pub fn gpu_state(&self) -> CarGpuState {
         CarGpuState {
             damage: self.damage_shown.map(f32::to_bits),
+            decals: self.decal_damage.map(|v| v.map(f32::to_bits)),
             anim: self.anim_time.map(f32::to_bits),
             blended: self.blended.map(|b| b.map(|(f, n, t)| (f, n, t.to_bits()))),
             roof: self.roof_state,
@@ -1988,6 +2030,7 @@ impl CarModel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarGpuState {
     damage: [u32; 10],
+    decals: Option<[u32; 10]>,
     anim: [u32; ANIMS],
     blended: [Option<(usize, usize, u32)>; ANIMS],
     roof: i32,
@@ -2052,9 +2095,16 @@ impl CarModel {
                 r.update_mesh_vertices(p.mesh, &v);
             }
         }
+        // Restore each affected page from its base, including every
+        // overlapping decal in original order. A new HD twin needs all pages.
+        let old = self.decal_damage.replace(*damage);
+        let dirty = |patch: &&nfs_assets::car::DamagePatch| {
+            let z = patch.zone as usize;
+            old.is_none_or(|v| v[z] != damage[z])
+        };
         // ENHANCEMENT ENH-LIVETEX: the HD twins of the touched pages, recomposed from the HD base page and the HD-scale decals
         if let Some(hd) = &self.live.hd {
-            let touched: std::collections::BTreeSet<usize> = hd.patches.iter().map(|p| p.page).collect();
+            let touched: std::collections::BTreeSet<usize> = hd.patches.iter().filter(dirty).map(|p| p.page).collect();
             for page_index in touched {
                 let (Some(Some(base)), Some(Some(tex))) = (hd.pages.get(page_index), hd.tex.get(page_index)) else { continue };
                 if base.rgba.is_empty() {
@@ -2071,7 +2121,7 @@ impl CarModel {
             return;
         }
         let touched: Vec<usize> = {
-            let mut v: Vec<usize> = self.damage_patches.iter().map(|p| p.page).collect();
+            let mut v: Vec<usize> = self.damage_patches.iter().filter(dirty).map(|p| p.page).collect();
             v.sort_unstable();
             v.dedup();
             v
@@ -2083,7 +2133,11 @@ impl CarModel {
             for patch in self.damage_patches.iter().filter(|p| p.page == page_index) {
                 nfs_assets::car::blend_patch(&mut page, patch, damage[patch.zone as usize]);
             }
-            r.update_texture(tex, &TextureData::single(page.width, page.height, page.cache_rgba().into_owned()));
+            let rgba = match page.cache_rgba() {
+                std::borrow::Cow::Owned(converted) => converted,
+                std::borrow::Cow::Borrowed(_) => page.rgba,
+            };
+            r.update_texture(tex, &TextureData::single(page.width, page.height, rgba));
         }
     }
 
@@ -2859,6 +2913,22 @@ mod driver_tests {
         assert!(sweep_key(true, 3) < sweep_key(true, 4));
     }
 
+    #[test]
+    fn quest_crush_geometry_covers_every_race_pass_and_borrowed_aerials() {
+        let race = [race_passes(0, 4, false), race_passes(0, 4, true)];
+        let cockpit = [in_car_passes(0, 4, false), in_car_passes(0, 4, true)];
+        for passes in race.into_iter().chain(cockpit) {
+            for pass in passes {
+                assert!(needs_crush_geometry(true, 0, pass.lod));
+            }
+        }
+        for lod in 2..=7 {
+            assert!(!needs_crush_geometry(true, 0, lod));
+            assert!(needs_crush_geometry(true, 0x3A, lod));
+            assert!(needs_crush_geometry(false, 0, lod));
+        }
+    }
+
     /// The car draw's calls (the dll's 0x10001090): the driver from the dll's `0x10005094` below
     /// effective class 4, the body from LOD `eff` (`0x100050E0[7·detail + class]`), the wheels from
     /// `0x1000516C[class]` (or the traffic's `0x10005188`), none with the flag.
@@ -2946,16 +3016,18 @@ mod driver_tests {
         let frames = (0..31).map(|k| AnimFrame { rotation: [0.0, 0.0, 0.0, 1.0], position: [0.0, k as f32, 0.0], scale: [1.0; 3] }).collect();
         let track = AnimTrack { frames };
         let flags = nfs_formats::animdefs::PieceFlags::default();
-        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 0);
+        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 0.0);
         assert!(playing && m.w_axis.truncate().length() < 1e-6);
+        let (half, _) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 0.5);
+        assert!((half.w_axis.y - 0.5 / 1.28).abs() < 1e-5 && (half.w_axis.x - 0.64).abs() < 1e-5);
         // 16 ticks = 12.5 frames: y halfway between 12 and 13, x drift 16 · 1.28
-        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 16);
+        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::X, 16.0);
         assert!(playing);
         assert!((m.w_axis.y - 12.5).abs() < 1e-4 && (m.w_axis.x - 16.0 * 1.28).abs() < 1e-3, "{m:?}");
         // 29 frames = 37.12 ticks: the last frame, held, and the player done
-        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::ZERO, 38);
+        let (m, playing) = sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::ZERO, 38.0);
         assert!(!playing && (m.w_axis.y - 30.0).abs() < 1e-6);
-        assert!(sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::ZERO, 37).1);
+        assert!(sample_piece(&track, 0.1 / 5.0, flags, 0.0, Vec3::ZERO, 37.0).1);
     }
 
     /// `AnimatedSound::eval_pair` (`engine-audio.md` §7.4's `p1`/`p2`, the autobahn train's own

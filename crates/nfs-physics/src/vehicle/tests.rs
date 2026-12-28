@@ -5,6 +5,7 @@ fn a_pole_pushes_in_the_xz_plane() {
     let specs = specs_993();
     let mut v = Vehicle::new(Vec3::new(0.0, -4.0, 0.0), Mat3::IDENTITY, &specs, 0.7, 0.3);
     v.velocity = Vec3::new(1.0, 1.1, 0.0);
+    v.speed_est = v.horizontal_speed();
     let pole = crate::props::Prop {
         shape: crate::props::PropShape::Cylinder { radius: 0.25 },
         aabb_min: Vec3::new(0.3, 9.0, -0.25),
@@ -174,6 +175,7 @@ fn autoshift_holds_at_part_throttle_and_kicks_down_without_d81() {
     let at = |v: &mut Vehicle, gear: usize, rpm_in_gear: f32, throttle: f32| {
         let s = rpm_in_gear / specs.ratio_rpm_per_mps[gear];
         v.velocity = Vec3::new(0.0, 0.0, s);
+        v.speed_est = s;
         v.v_local = v.velocity;
         v.gear = gear;
         v.prev_gear = 1;
@@ -392,4 +394,94 @@ fn state_enums_keep_the_original_values() {
     let specs = specs_993();
     let v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.7, 0.3);
     assert_eq!((v.race_state, v.contact_kind, v.engine_arm), (RaceState::Racing, ContactKind::None, EngineArm::None));
+}
+
+// Reference cases from nfs-pu-port's generated C, with the same initial car-info
+// and wheel fields on both sides. No external data is needed to replay them.
+#[test]
+fn steering_uses_the_sample_mode_after_the_dead_engine_gate() {
+    let specs = specs_993();
+    let mut v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.75, 0.3);
+    v.engine_alive = 120;
+    v.steer_target = 60;
+    v.process_input(&specs);
+    assert_eq!(v.steer, 12);
+    v.direct_steering = true;
+    v.process_input(&specs);
+    assert_eq!(v.steer, 60);
+    v.steer_target = -126;
+    v.process_input(&specs);
+    assert_eq!(v.steer, -126);
+    v.engine_alive = 0;
+    v.steer_target = 0;
+    v.process_input(&specs);
+    assert_eq!(v.steer, -126);
+    v.engine_alive = 120;
+    v.ai_driven = true;
+    v.process_input(&specs);
+    assert_eq!(v.steer, -63);
+}
+
+#[test]
+fn automatic_reads_the_last_ground_speed_even_after_an_impulse() {
+    let specs = specs_993();
+    let mut v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.75, 0.3);
+    v.game_tick = 600;
+    v.engine_alive = 120;
+    v.gear = 3;
+    v.requested_gear = 3;
+    v.automatic = true;
+    v.race_started = true;
+    v.brake_raw = 252;
+    v.speed_est = 0.25;
+    v.process_input(&specs);
+    assert_eq!(v.gear, 3, "zero instantaneous velocity cannot engage reverse yet");
+    v.speed_est = specs.redline * 1.1 / specs.ratio_rpm_per_mps[3];
+    v.rpm = 10000.0;
+    v.throttle = 1.0;
+    v.auto_shift(&specs);
+    assert_eq!(v.gear, 4);
+}
+
+#[test]
+fn abs_clamps_before_slide_and_pulses_below_the_signed_speed_threshold() {
+    let specs = specs_993();
+    let brake = |tick, vz: f32, abs, handbrake| {
+        let mut v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.75, 0.3);
+        v.gear = 2;
+        v.brake_byte = 252;
+        v.abs = abs;
+        v.handbrake = handbrake;
+        v.game_tick = tick;
+        v.v_local.z = vz;
+        v.wheels[2].limit = 2.0;
+        v.wheels[2].slip_vel[2] = -16.0 * vz;
+        v.wheels[2].demand = -6.0 * vz.signum();
+        v.tyre(2, &specs, 0.0);
+        let w = &v.wheels[2];
+        (w.locked, w.longitudinal, w.demand)
+    };
+    assert_eq!(brake(600, 18.0, true, false), (true, -1.75, -2.0));
+    assert_eq!(brake(602, 18.0, true, false), (false, -2.0, -2.0));
+    assert_eq!(brake(600, 25.0, true, false), (false, -2.0, -2.0));
+    assert_eq!(brake(600, -25.0, true, false), (true, 1.75, 2.0));
+    assert_eq!(brake(602, 18.0, false, false), (true, -1.75, -11.4));
+    assert_eq!(brake(602, 18.0, true, true), (true, -1.75, -11.4));
+}
+
+#[test]
+fn wheel_phase_only_reduces_above_one_turn() {
+    let mut specs = specs_993();
+    specs.circumference = 2.0;
+    let mut v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.75, 0.3);
+    v.gear = 1;
+    v.v_local.z = -32.0;
+    v.step64(&specs);
+    assert_eq!(v.wheels[0].rotation, -0.25);
+    v.v_local.z = 96.0;
+    v.wheels[0].rotation = 0.25;
+    v.wheels[1].rotation = 0.875;
+    v.step64(&specs);
+    assert_eq!(v.wheels[0].rotation, 1.0);
+    assert_eq!(v.wheels[1].rotation, -0.375);
 }

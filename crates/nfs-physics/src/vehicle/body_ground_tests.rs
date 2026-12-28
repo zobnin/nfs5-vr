@@ -170,10 +170,11 @@ fn reset_request_gates_and_hold() {
     let specs = tests::specs_993();
     let mut v = Vehicle::new(Vec3::ZERO, Mat3::IDENTITY, &specs, 0.8, 0.3);
     assert!(!v.reset_request(true, 0x300));
-    v.velocity = Vec3::new(27.6, 0.0, 0.0);
+    v.speed_est = 27.6;
     assert!(!v.reset_request(true, 0x400));
     // the estimate of (20, 20) is 25, under 27.6, though the true speed is 28.3
     v.velocity = Vec3::new(20.0, 0.0, 20.0);
+    v.speed_est = v.horizontal_speed();
     assert!(v.reset_request(true, 0x400));
     assert_eq!(v.reset_hold, 0x9F);
     for _ in 0..0x9F {

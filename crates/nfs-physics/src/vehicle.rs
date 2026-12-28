@@ -161,7 +161,7 @@ pub struct Controls {
 pub struct Wheel {
     pub contact: bool,
     pub wet: bool,
-    /// rotation angle, turns in [0,1)
+    /// Wheel phase in turns. Reverse travel can leave it negative (0x4A2839).
     pub rotation: f32,
     /// The surface nibble, `zone & 0xF` — what the grip table (0x4A1962 `and eax, 0xF`),
     /// `Roughness` (0x49976F) and the car renderer (0x43F02B) read.
@@ -367,6 +367,9 @@ pub struct Vehicle {
     pub wet_track: bool,
     pub throttle: f32,
     pub brake: f32,
+    /// A human analogue axis (.RAMPS == 0 at car-info +0x14). Replay samples carry
+    /// this flag independently of the controller currently connected.
+    pub direct_steering: bool,
     pub steer_target: i32,
     pub steer: i32,
     pub handbrake: bool,
@@ -374,8 +377,9 @@ pub struct Vehicle {
     /// Before the race start the original forces effective throttle 0 / brake full (0x49DD20,
     /// game tick < 0x1C0) without touching the raw controller bytes.
     pub race_started: bool,
-    /// TCS (car-info +0x24) or AI car: a traction-limited wheel clamps its demand to the grip limit
-    /// instead of spinning/locking (`Tyre` 0x4A20D0, CONFIRMED).
+    /// .ABS (car-info +0x24), independent of .TRACTION (+0x20) and the AI flag.
+    pub abs: bool,
+    /// AI wheel and surface rules (+0xDA8).
     pub traction_control: bool,
     /// `car+0x52C & 4` is clear — the car is driven by the AI, not a human. The rev limiter's
     /// standing-start branch is the one place the original asks (`physics.md` §4.1).
@@ -644,11 +648,13 @@ impl Vehicle {
             wet_track: false,
             throttle: 0.0,
             brake: 0.0,
+            direct_steering: false,
             steer_target: 0,
             steer: 0,
             handbrake: false,
             automatic: true,
             race_started: true,
+            abs: false,
             traction_control: false,
             ai_driven: false,
             is_traffic: false,
@@ -824,7 +830,7 @@ impl Vehicle {
             && self.race_state == RaceState::Racing
             && game_tick > TICK_RESET_ALLOWED
             && self.reset_hold == 0
-            && self.horizontal_speed() < RESET_SPEED_LIMIT;
+            && self.speed_est < RESET_SPEED_LIMIT;
         if go {
             self.reset_hold = RESET_HOLD;
         }
@@ -1179,9 +1185,10 @@ impl Vehicle {
         if self.surface_nibble() == 3 && speed > SURFACE3_DAMP_SPEED {
             self.velocity *= 0.995;
         } else if self.gear > 1 && self.throttle < 0.25 && speed < 30.0 && specs.grip > 2.5 {
-            let k = 1.0 - 0.05 * self.angular_velocity.y.abs();
-            self.velocity.x *= k;
-            self.velocity.z *= k;
+            // 0x49FC2C…0x49FC45 keeps the multiplier in the register for both components.
+            let k = 1.0 - f64::from(0.05f32) * f64::from(self.angular_velocity.y.abs());
+            self.velocity.x = (f64::from(self.velocity.x) * k) as f32;
+            self.velocity.z = (f64::from(self.velocity.z) * k) as f32;
         } else if self.gear == 1 && gravity_l.z.abs() < 0.5 {
             let f = if vl.z.abs() >= 20.0 && self.steer.abs() <= 32 { 0.998 } else { 0.99 };
             self.velocity *= f;
@@ -1223,7 +1230,12 @@ impl Vehicle {
                 f64::from(vz) / circ
             };
             if self.net_car || !wh.locked {
-                wh.rotation = ((turns * f64::from(1.0f32 / 64.0) + f64::from(wh.rotation)) as f32).rem_euclid(1.0);
+                wh.rotation = (turns * f64::from(DT64) + f64::from(wh.rotation)) as f32;
+            }
+            // 0x4A2839…0x4A2858: reduce only above one turn, by the nearest integer.
+            // The suspension reads this same phase on the next wheel probe.
+            if wh.rotation > 1.0 {
+                wh.rotation -= fistp(wh.rotation) as f32;
             }
         }
     }

@@ -697,7 +697,9 @@ impl App {
         self.hud_state.replay_bar.transition(clock);
         let page_up = self.results.is_some() && usize::from(self.hud_state.pages.page) < self.result_pages().len();
         let queued = self.paused || self.replay_save.up || self.replay_save.overwrite || page_up;
-        self.hud_state.replay_bar.pin(queued);
+        // Forty frames is barely half a second on Quest. Keep the small
+        // controls visible so a player can find them and aim the ray.
+        self.hud_state.replay_bar.pin(queued || self.quest_replay_panel());
     }
 
     /// The bar's 0xF, in the pump (0x4264EE…0x42663C): the dialog on top closed (slot 5(0)) and
@@ -991,7 +993,7 @@ pub(crate) fn resolve_replay_car(paths: &GamePaths, rs: &mut nfs_game::replay::R
         return;
     }
     let cat = if rs.car_id != 0 {
-        std::fs::read(paths.fe_data().join("Data").join("nfs5.car"))
+        std::fs::read(paths.fe_table("nfs5.car"))
             .map_err(|e| tracing::warn!(error = %e, "nfs5.car"))
             .ok()
             .and_then(|d| nfs_formats::fedata::parse_car_catalog(&d).ok())

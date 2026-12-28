@@ -89,6 +89,10 @@ struct Spot {
 
 #[derive(Default)]
 pub(crate) struct TouchPad {
+    #[cfg(feature = "quest")]
+    pub(crate) quest: super::events::quest_controls::Controls,
+    #[cfg(feature = "quest")]
+    pub(crate) cockpit: super::events::quest_cockpit::Cockpit,
     fingers: HashMap<u64, Finger>,
     /// the finger that is the mouse
     pointer: Option<u64>,
@@ -128,7 +132,11 @@ pub(crate) const MOBILE: bool = cfg!(any(target_os = "ios", target_os = "android
 
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| MOBILE || std::env::var_os("NFS_TOUCH_PAD").is_some())
+    *ON.get_or_init(|| {
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        if std::env::var("NFS5_VR").as_deref() == Ok("1") { return false; }
+        MOBILE || std::env::var_os("NFS_TOUCH_PAD").is_some()
+    })
 }
 
 /// The window's pixels per HUD pixel. The HUD is laid out on a 640x480 design screen centred in `physical / scale` pixels, and a phone's
@@ -515,6 +523,9 @@ impl App {
 
     /// The app comes back: the frames go on.
     pub(crate) fn touch_resumed(&mut self) {
+        // Android pauses the audio stream even when the touchscreen overlay
+        // is disabled. Quest uses OpenXR input and still needs that stream.
+        #[cfg(not(target_os = "android"))]
         if !enabled() {
             return;
         }
@@ -522,11 +533,11 @@ impl App {
         // start-up movies have it while they play) makes a new one of SDL's new `ANativeWindow`
         #[cfg(target_os = "android")]
         {
-            if let Some(r) = self.intro.as_mut().map(|i| &mut i.renderer).or(self.renderer.as_mut()) {
-                r.recreate_surface();
-            }
             if let Some(a) = &self.snd.audio {
                 a.set_device_paused(false);
+            }
+            if enabled() && let Some(r) = self.intro.as_mut().map(|i| &mut i.renderer).or(self.renderer.as_mut()) {
+                r.recreate_surface();
             }
         }
         if let Some(w) = &self.window {

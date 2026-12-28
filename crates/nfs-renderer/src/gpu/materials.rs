@@ -9,7 +9,7 @@ use super::*;
 const GAMMA_MAX: f32 = 4.0;
 
 /// A scene sampler's place in the sampler tables (`Core::samplers` and the E2 / level-0 / point ones): the address modes (bit 0
-/// `CLAMP` u, bit 1 `CLAMP` v; what `GpuMaterial::sampler` holds) and, in `Core::samplers` only, bit 2: `POINT` between the levels
+/// `CLAMP` u, bit 1 `CLAMP` v; the address in `MaterialSampler`) and, in `Core::samplers` only, bit 2: `POINT` between the levels
 /// (`[0x69DD1D]` clear, [`Core::set_trilinear`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SamplerKey {
@@ -21,7 +21,7 @@ impl SamplerKey {
     /// `WRAP` / `WRAP`, the mips filtered.
     pub(super) const WRAP: Self = Self { clamp: [false; 2], point_mips: false };
 
-    /// The key of an address index (`GpuMaterial::sampler`).
+    /// The key of the address index in `MaterialSampler`.
     pub(super) const fn of_address(a: usize) -> Self {
         Self { clamp: [a & 1 != 0, a & 2 != 0], point_mips: false }
     }
@@ -42,12 +42,74 @@ impl SamplerKey {
     }
 }
 
+/// Materials sharing a texture can still require different minification filters.
+#[derive(Clone, Copy)]
+pub(super) struct MaterialSampler {
+    address: usize,
+    track: bool,
+}
+
+impl MaterialSampler {
+    fn for_material(desc: &MaterialDesc, quest: bool) -> Self {
+        // TrackWorld uses the original Rs states and follows the view's winding,
+        // including two-sided cutouts. Car pages have their own culling rules.
+        let track = quest && desc.device_states && desc.view_cull;
+        let address = SamplerKey { clamp: desc.clamp, point_mips: false }.address();
+        Self { address, track }
+    }
+
+    pub(super) fn key(self) -> u64 {
+        self.address as u64 | (self.track as u64) << 2
+    }
+
+    fn bias(self, original: f32) -> f32 {
+        // A negative bias selects a sharper level than the pixel footprint can resolve.
+        if self.track { original.max(0.0) } else { original }
+    }
+}
+
+fn track_spec(address: usize, anisotropy: u16) -> SamplerSpec {
+    SamplerSpec {
+        anisotropy,
+        ..SamplerSpec::of_key(SamplerKey::of_address(address), wgpu::FilterMode::Linear, wgpu::MipmapFilterMode::Linear)
+    }
+}
+
+pub(super) fn track_samplers(device: &wgpu::Device, anisotropy: u16) -> Option<[wgpu::Sampler; 4]> {
+    crate::quest_active().then(|| std::array::from_fn(|i| track_spec(i, anisotropy).create(device, "Quest track")))
+}
+
+#[test]
+fn quest_track_minification_preserves_close_detail_and_material_keys() {
+    let mut keys = std::collections::HashSet::new();
+    for i in 0..4 {
+        let clamp = SamplerKey::of_address(i).clamp;
+        let material = MaterialDesc { clamp, view_cull: true, device_states: true, ..MaterialDesc::flat() };
+        let track = MaterialSampler::for_material(&material, true);
+        let car = MaterialSampler::for_material(&MaterialDesc { view_cull: false, ..material }, true);
+        let desktop = MaterialSampler::for_material(&material, false);
+        assert_eq!(MaterialSampler::for_material(&MaterialDesc { cull_back: false, ..material }, true).key(), track.key());
+        assert!(keys.insert(track.key()) && keys.insert(car.key()));
+        assert!(track.key() < 16 && car.key() < 16);
+        assert_eq!(desktop.key(), car.key());
+        assert_eq!((track.bias(-1.), track.bias(0.5)), (0., 0.5));
+        assert_eq!((car.bias(-1.), desktop.bias(-1.)), (-1., -1.));
+        for level in [1, 4, 8, 16] {
+            let spec = track_spec(track.address, level);
+            assert_eq!([spec.clamp_u, spec.clamp_v], clamp);
+            assert_eq!(spec.anisotropy, level);
+            assert_eq!(spec.mip, wgpu::MipmapFilterMode::Linear);
+            assert_eq!(spec.lod_max, SamplerSpec::ALL_LEVELS);
+        }
+    }
+}
+
 impl Core {
     /// ISS36-VRAM-LEAK: a material put at the slot the front handed out - the next one, or a released one's (`Renderer::create_material`).
     pub(crate) fn create_material_at(&mut self, desc: MaterialDesc, at: MaterialId) -> MaterialId {
         let texture = desc.texture.unwrap_or(self.res.white);
         let env = desc.env_texture.unwrap_or(self.res.white);
-        let sampler = SamplerKey { clamp: desc.clamp, point_mips: false }.address();
+        let sampler = MaterialSampler::for_material(&desc, crate::quest_active());
         let bind_group = self.material_bind_group(texture, sampler, env);
         let bind_group_point = desc.false_sort.then(|| self.material_bind_group_point(texture, sampler, env));
         self.place_material(at, GpuMaterial {
@@ -57,7 +119,7 @@ impl Core {
             blend_pair: desc.blend_pair.min(3),
             device_states: desc.device_states,
             sampler,
-            lod_bias: desc.lod_bias,
+            lod_bias: sampler.bias(desc.lod_bias),
             cull_back: desc.cull_back,
             view_cull: desc.view_cull,
             depth_bias: desc.depth_bias,
@@ -120,6 +182,15 @@ impl Core {
     pub fn set_headlight_map(&mut self, map: &[u8]) {
         if map.len() == NIGHT_MAP_BYTES {
             self.queue.write_buffer(&self.headlight_map_buf, 0, map);
+            #[cfg(feature = "quest")]
+            if crate::quest_active() {
+                self.queue.write_texture(
+                    kit::level_copy(self.head_mask.texture(), 0),
+                    &headlight_mask(map),
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(128), rows_per_image: Some(128) },
+                    kit::extent(128, 128),
+                );
+            }
         }
     }
 
@@ -156,6 +227,8 @@ impl Core {
         GlobalsSet {
             globals: &self.globals_buf,
             night_map: &self.headlight_map_buf,
+            #[cfg(feature = "quest")]
+            head_mask: &self.head_mask,
             proj: pick(self.proj_tex),
             proj_sampler: &self.samplers.proj[!self.modes.trilinear as usize],
             head: pick(self.head_tex),
@@ -195,14 +268,17 @@ impl Core {
 
     /// A material's bind group: its texture, the sampler for its address modes under the current
     /// mip filter, and the environment map.
-    pub(super) fn material_bind_group(&self, texture: TextureId, sampler: usize, env: TextureId) -> wgpu::BindGroup {
+    pub(super) fn material_bind_group(&self, texture: TextureId, filter: MaterialSampler, env: TextureId) -> wgpu::BindGroup {
+        let sampler = filter.address;
         // ENHANCEMENT ENH-LIVETEX: the HD twin while E41 is on (the original's id otherwise, master's path)
         let texture = self.shown_texture(texture);
         // ENHANCEMENT E2: on, trilinear + anisotropic for every material; off, a texture with a
         // generated chain keeps to level 0 (what the original has), the rest is master's sampler
         let e2 = self.enhancements.is_on(crate::E2);
         let generated = self.res.textures.get(texture.0 as usize).is_some_and(|t| t.generated.is_some());
-        let sampler = if e2 {
+        let sampler = if filter.track && let Some(track) = &self.samplers.track {
+            &track[sampler]
+        } else if e2 {
             &self.samplers.aniso[sampler]
         } else if generated {
             &self.samplers.level0[sampler]
@@ -214,7 +290,13 @@ impl Core {
 
     /// The same bind group with `MAG`/`MINFILTER` `POINT` (Thrash 7 ← 0) — `LayerFalseSort1`'s
     /// other arm, for a `FakeSort` material only.
-    pub(super) fn material_bind_group_point(&self, texture: TextureId, sampler: usize, env: TextureId) -> wgpu::BindGroup {
+    pub(super) fn material_bind_group_point(&self, texture: TextureId, filter: MaterialSampler, env: TextureId) -> wgpu::BindGroup {
+        // FakeSort can request a point-filtered second binding. Keep thin scenery
+        // stable even if that draw switches to the single-pass path.
+        if filter.track {
+            return self.material_bind_group(texture, filter, env);
+        }
+        let sampler = filter.address;
         let texture = self.shown_texture(texture); // ENHANCEMENT ENH-LIVETEX
         // ENHANCEMENT E2 off: a generated chain is not sampled (see `material_bind_group`)
         let generated = self.res.textures.get(texture.0 as usize).is_some_and(|t| t.generated.is_some());
@@ -249,6 +331,7 @@ impl Core {
         let clamp = if self.samplers.aniso_supported { want } else { 1 };
         if clamp != self.samplers.aniso_clamp {
             self.samplers.aniso_clamp = clamp;
+            self.samplers.track = track_samplers(&self.device, clamp);
             self.samplers.aniso = std::array::from_fn(|i| {
                 let k = SamplerKey::of_address(i);
                 make_scene_sampler(&self.device, k.clamp[0], k.clamp[1], wgpu::MipmapFilterMode::Linear, clamp, None)
@@ -307,6 +390,8 @@ impl Core {
 pub(super) struct GlobalsSet<'a> {
     pub globals: &'a wgpu::Buffer,
     pub night_map: &'a wgpu::Buffer,
+    #[cfg(feature = "quest")]
+    pub head_mask: &'a wgpu::TextureView,
     pub proj: &'a wgpu::TextureView,
     pub proj_sampler: &'a wgpu::Sampler,
     pub head: &'a wgpu::TextureView,
@@ -319,6 +404,29 @@ pub(super) struct GlobalsSet<'a> {
     pub spot: &'a spot::SpotState,
     pub lamp: &'a lamps::LampState,
     pub contacts: &'a wgpu::Buffer,
+}
+
+// The game's valid samples cover rows 1..=126 and columns -62..=62
+// (indices 2..=126). A black rim lets the filter fade to zero before
+// ClampToEdge can extend any non-zero texels beyond the projector.
+#[cfg(any(feature = "quest", test))]
+fn headlight_mask(map: &[u8]) -> Vec<u8> {
+    let mut mask = vec![0; NIGHT_MAP_BYTES];
+    for y in 1..=126 {
+        let row = y * 128 + 2..y * 128 + 127;
+        mask[row.clone()].copy_from_slice(&map[row]);
+    }
+    mask
+}
+
+#[test]
+fn quest_headlight_mask_keeps_the_beam_and_blacks_out_the_filter_border() {
+    let map: Vec<u8> = (0..NIGHT_MAP_BYTES).map(|i| (i % 255 + 1) as u8).collect();
+    let mask = headlight_mask(&map);
+    for (i, &value) in mask.iter().enumerate() {
+        let inside = (1..=126).contains(&(i / 128)) && (2..=126).contains(&(i % 128));
+        assert_eq!(value, if inside { map[i] } else { 0 }, "texel {i}");
+    }
 }
 
 impl GlobalsSet<'_> {
@@ -339,6 +447,8 @@ impl GlobalsSet<'_> {
             entries: &[
                 buf(b::GLOBALS, self.globals),
                 buf(b::NIGHT_MAP, self.night_map),
+                #[cfg(feature = "quest")]
+                view(b::HEAD_MASK, self.head_mask),
                 view(b::PROJ_TEX, self.proj),
                 sampler(b::PROJ_SAMPLER, self.proj_sampler),
                 view(b::HEAD_TEX, self.head),

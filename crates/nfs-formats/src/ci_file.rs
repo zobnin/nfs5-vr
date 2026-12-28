@@ -4,6 +4,12 @@
 
 use std::path::{Path, PathBuf};
 
+/// Use the spelling on disk for a required file, keeping the requested
+/// path for the I/O error when the file is missing.
+pub fn resolve_file(dir: &Path, name: &str) -> PathBuf {
+    find_file(dir, name).unwrap_or_else(|| dir.join(name))
+}
+
 /// `dir/name` when it exists with exactly that spelling, else the directory entry whose name
 /// equals `name` ignoring ASCII case.
 pub fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {

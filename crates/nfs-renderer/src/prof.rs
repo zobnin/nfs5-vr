@@ -74,7 +74,7 @@ struct Prof {
     /// `NFS_GPU_PROFILE` is set: the blocking per-pass log
     log: bool,
     /// the live read-back's `map_async` has completed (set by its callback)
-    mapped: std::sync::Arc<AtomicBool>,
+    mapped: std::sync::Arc<std::sync::atomic::AtomicU8>,
     state: Mutex<State>,
 }
 
@@ -89,6 +89,8 @@ struct State {
     submits: u32,
     /// live mode: a read-back of `pending.len()` passes is mapped (or being mapped); no pass is timed meanwhile
     pending: Vec<String>,
+    #[cfg(feature = "quest")]
+    pending_frame: u64,
 }
 
 static PROF: OnceLock<Prof> = OnceLock::new();
@@ -146,11 +148,28 @@ pub fn live_stats() -> LiveStats {
     LAST.lock().map(|l| l.clone()).unwrap_or_default()
 }
 
+#[inline]
+fn recording() -> bool {
+    #[cfg(feature = "quest")]
+    { crate::quest_trace::id() != 0 }
+    #[cfg(not(feature = "quest"))]
+    { false }
+}
+
+// Sample one pair in three at most, alternating the phase relative to
+// half-rate mirrors. A pending map always wins over taking another sample.
+#[inline]
+fn sample_passes() -> bool {
+    #[cfg(feature = "quest")]
+    if crate::quest_trace::id() % 3 == 1 { return true; }
+    live()
+}
+
 /// One draw call of `tris` triangles (only counted while the panel is open).
 #[inline]
 pub(crate) fn count_draw(tris: u64) {
     cpu_count("n draws", 1);
-    if LIVE.load(Relaxed) {
+    if live() || recording() {
         DRAWS.fetch_add(1, Relaxed);
         TRIS.fetch_add(tris, Relaxed);
     }
@@ -190,7 +209,7 @@ pub(crate) fn init(device: &wgpu::Device, queue: &wgpu::Queue) {
 
 fn slot(label: &'static str) -> Option<(&'static wgpu::QuerySet, u32, u32)> {
     let p = PROF.get()?;
-    if !p.log && !LIVE.load(Relaxed) {
+    if !p.log && !sample_passes() {
         return None;
     }
     let mut s = p.state.lock().ok()?;
@@ -230,7 +249,7 @@ pub(crate) fn cp(label: &'static str) -> Option<wgpu::ComputePassTimestampWrites
 /// Resolve the passes recorded since the last call; call before `encoder.finish()` of every encoder with timed passes.
 pub(crate) fn resolve(encoder: &mut wgpu::CommandEncoder) {
     let Some(p) = PROF.get() else { return };
-    if !p.log && !LIVE.load(Relaxed) {
+    if !p.log && !sample_passes() {
         return;
     }
     let Ok(mut s) = p.state.lock() else { return };
@@ -245,15 +264,23 @@ pub(crate) fn resolve(encoder: &mut wgpu::CommandEncoder) {
 
 /// The frame's end: read the resolved timestamps (the device is waited for) and add them up.
 pub(crate) fn end_frame(device: &wgpu::Device) {
-    if LIVE.load(Relaxed) {
+    #[cfg(feature = "quest")]
+    if crate::quest_trace::first_eye() && !PROF.get().is_some_and(|p| p.log) { return; }
+    if live() || recording() {
         let mut l = LAST.lock();
         if let Ok(l) = l.as_mut() {
             l.draws = DRAWS.swap(0, Relaxed);
             l.tris = TRIS.swap(0, Relaxed);
+            #[cfg(feature = "quest")]
+            crate::quest_trace::change(|f| {
+                f.draws += l.draws;
+                f.triangles += l.tris;
+            });
         }
     }
     let Some(p) = PROF.get() else { return };
-    if !p.log && !LIVE.load(Relaxed) {
+    // Poll on intervening frames too, but never wait for completion.
+    if !p.log && !live() && !recording() {
         return;
     }
     let Ok(mut s) = p.state.lock() else { return };
@@ -305,8 +332,15 @@ pub(crate) fn end_frame(device: &wgpu::Device) {
 fn end_frame_live(device: &wgpu::Device, p: &Prof, s: &mut State) {
     if !s.pending.is_empty() {
         let _ = device.poll(wgpu::PollType::Poll);
-        if !p.mapped.load(Relaxed) {
-            return;
+        match p.mapped.load(Relaxed) {
+            0 => return,
+            1 => {}
+            _ => {
+                // A failed mapping must not suppress all later samples.
+                s.pending.clear();
+                p.mapped.store(0, Relaxed);
+                return;
+            }
         }
         let labels = std::mem::take(&mut s.pending);
         let slice = p.readback.slice(..labels.len() as u64 * 16);
@@ -320,13 +354,15 @@ fn end_frame_live(device: &wgpu::Device, p: &Prof, s: &mut State) {
                 total += ms;
                 *passes.entry(l.clone()).or_default() += ms;
             }
+            #[cfg(feature = "quest")]
+            crate::quest_trace::gpu(s.pending_frame, &passes, total);
             if let Ok(mut l) = LAST.lock() {
                 l.gpu_total_ms = Some(total);
                 l.gpu_passes = passes.into_iter().collect();
             }
         }
         p.readback.unmap();
-        p.mapped.store(false, Relaxed);
+        p.mapped.store(0, Relaxed);
         return;
     }
     let n = s.resolved;
@@ -334,13 +370,13 @@ fn end_frame_live(device: &wgpu::Device, p: &Prof, s: &mut State) {
         s.labels.clear();
         return;
     }
-    p.mapped.store(false, Relaxed);
+    p.mapped.store(0, Relaxed);
     let mapped = p.mapped.clone();
     p.readback.slice(..n as u64 * 16).map_async(wgpu::MapMode::Read, move |r| {
-        if r.is_ok() {
-            mapped.store(true, Relaxed);
-        }
+        mapped.store(if r.is_ok() { 1 } else { 2 }, Relaxed);
     });
+    #[cfg(feature = "quest")]
+    { s.pending_frame = crate::quest_trace::id(); }
     s.pending = std::mem::take(&mut s.labels);
     s.pending.truncate(n as usize);
     s.resolved = 0;
@@ -562,6 +598,15 @@ pub(crate) fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(device: &wgpu:
     let _cpu = cpu_span("wgpu submit");
     cpu_count("n submits", 1);
     if !MARKS_ON.load(Relaxed) {
+        #[cfg(feature = "quest")]
+        if let Some(start) = crate::quest_trace::timer() {
+            let result = queue.submit(cbs);
+            crate::quest_trace::change(|f| {
+                f.submits += 1;
+                f.submit_us += start.elapsed().as_micros() as u64;
+            });
+            return result;
+        }
         return queue.submit(cbs);
     }
     let seg = |label| {

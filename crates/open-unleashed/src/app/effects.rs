@@ -2,13 +2,47 @@
 
 use crate::*;
 
+/// Particles follow the pass camera. Only a tracked main view also has a
+/// fixed driver position and car orientation for the track's lamp sprites.
+#[derive(Clone, Copy)]
+pub(crate) struct EffectView {
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub seat: Option<(Vec3, Quat)>,
+}
+
+impl EffectView {
+    fn flare_axes(self, camera_d2: f32, pos: Vec3, direction: Vec3, rotate: bool) -> (Vec3, Vec3, Vec3) {
+        let (d2, forward, right, up) = match self.seat {
+            Some((origin, body)) => {
+                // Face the seat, even for a lamp seen through a side window.
+                // Swing the car's axes to that ray without using headset roll.
+                // Both eyes then see a single, fixed quad in the world.
+                let delta = pos - origin;
+                let forward = body * Vec3::Z;
+                let ray = delta.try_normalize().unwrap_or(forward);
+                let frame = Quat::from_rotation_arc(forward, ray) * body;
+                (delta.length_squared(), forward, frame * Vec3::NEG_X, frame * Vec3::Y)
+            }
+            None => (camera_d2, self.forward, self.right, self.up),
+        };
+        // 0x451A5A: retain the distance approximation and the flag-4 turn.
+        let dist = f32::from_bits((d2.to_bits() >> 1).wrapping_add(0x1FC0_0000));
+        let facing = -direction.dot(forward);
+        let angle = if rotate { (dist * 3.6 + facing * 120.0).to_radians() } else { 0.0 };
+        let (s, c) = angle.sin_cos();
+        (right * c + up * s, up * c - right * s, right.cross(up))
+    }
+}
+
 impl App {
     /// The entries the scene draw 0x468AE0 makes after the track walk and the cars, for **one
     /// view** (`self.camera` is that view's camera, `self.view_far` its far plane): the track's
     /// flares (0x451940, from the walk's drawers — `draws` is that walk's), then the systems'
     /// particles (0x455260 the track's, 0x43F6E0 the cars': 0x454430's billboards and 0x454EC0's
-    /// streaks). Each is built from the view's own eye and axes (`fwd`, `right`, `up`) with its
-    /// own depth bias `round(zbias · cam[+0xC] / d²)`, `cam[+0xC]` the view's `far · near / (far −
+    /// streaks). Each uses the pass camera for depth, even when VR anchors the lamp axes to the car. Its
+    /// depth bias is `round(zbias · cam[+0xC] / d²)`, `cam[+0xC]` the view's `far · near / (far −
     /// near)`, as the original's, whose camera `[0x628130]+0x10` is the pass's. *(Until
     /// 2026-09-30 the mirror's pass reused the main pass's entries: quads turned to the main
     /// view's axes and pulled toward the **main** eye — in a tunnel, a lamp every few metres, each
@@ -17,9 +51,10 @@ impl App {
     /// pool with what the main pass wrote and only the entries' bias differs.
     /// `main` also sets the alpha-test state the weather draw inherits (`weather_alpha_ref_one`)
     /// — the weather draw is the main view's alone.
-    pub(crate) fn effect_items(&mut self, fwd: Vec3, right: Vec3, up: Vec3, draws: &[Option<nfs_game::world::ArticleDraw>], main: bool, out: &mut Vec<nfs_renderer::DrawItem>) {
+    pub(crate) fn effect_items(&mut self, view: EffectView, draws: &[Option<nfs_game::world::ArticleDraw>], main: bool, out: &mut Vec<nfs_renderer::DrawItem>) {
         out.clear();
-        self.flare_items(out, fwd, right, up, draws);
+        self.flare_items(out, view, draws);
+        let EffectView { right, up, .. } = view;
         if let Some(p) = self.track_particles.as_ref() {
             // 0x454430 → 0x44F6E0: a camera-facing billboard per particle, turned about the
             // view axis, under the definition's blend (`+0x28` → Thrash 0x38, above) and
@@ -334,6 +369,21 @@ impl App {
         if !def.lit(0, self.tick as u32) {
             return out;
         }
+        if nfs_renderer::quest_active() {
+            let Some(bin) = self.track.sky_bin.as_ref() else { return out };
+            let ray = Vec3::from(bin.sun_position());
+            let Some(disc) = sky_disc(cam, ray) else { return out };
+            // Let the two asymmetric frusta clip the edges independently.
+            // The PC sprite's screen-position spin applies only to lens ghosts.
+            for k in 0..2 {
+                let Some(name) = def.textures[k].as_ref() else { continue };
+                let Some(&(mesh, material)) = self.draws.sun_sprites.get(name) else { continue };
+                let transform = disc * Mat4::from_scale(Vec3::new(def.sizes[k], def.sizes[k], 1.));
+                let main = view == SUN_VIEW_MAIN;
+                out.push(flare_layer(nfs_renderer::DrawItem::new(mesh, material, transform), def.colours[k], main, false, 1., 1.));
+            }
+            return out;
+        }
         let Some(pt) = self.sun_point(cam, aspect, view) else { return out };
         // one metre ahead — but the port's mirror camera keeps the view's near plane 1 (0x4691D0),
         // where the original's sky pass has put 0.15 / 700 on the view (0x45D51D) and the screen
@@ -447,28 +497,8 @@ impl App {
             let (half_x, half_y) = (size * (640.0 / virt_w) / (vw * 0.5) * tan_x * ahead, size * (480.0 / virt_h) / (vh * 0.5) * tan_y * ahead);
             let argb = def.colours[k];
             let m = Mat4::from_cols((r * (2.0 * half_x)).extend(0.0), (u * (2.0 * half_y)).extend(0.0), fwd.extend(0.0), centre.extend(1.0));
-            let tint = [((argb >> 16) & 0xFF) as f32 / 255.0, ((argb >> 8) & 0xFF) as f32 / 255.0, (argb & 0xFF) as f32 / 255.0];
-            let alpha_byte = if scale < 1.0 { (((argb >> 24) & 0xFF) as f64 * scale as f64) as u32 } else { argb >> 24 };
-            out.push(nfs_renderer::DrawItem {
-                light: tint,
-                alpha: alpha_byte as f32 / 255.0,
-                layer_light: Some(unlit(tint)),
-                sky_pass: !overlay,
-                main_view_only: main,
-                fog_w: if ahead == 1.0 { 0.0 } else { 1.0 },
-                overlay,
-                // 0x45D245: Thrash 0x24 ← 10 before 0x460460 (the sun's pass runs under the sky
-                // pass's own states)
-                alpha_test: overlay,
-                alpha_ref: 10,
-                // ENHANCEMENT E11: the sun's disc and the lens flare's layers of the MAIN view reach above
-                // white in the float scene (the renderer applies it only with E11 and E7 on); their alpha
-                // is already the original's probe scale, so the boost follows the occlusion test
-                // only the sun's own layers (sky pass), never the lens flare's ghosts (`overlay`): a
-                // saturated pink ghost has m = 1 in its red channel, so the boost made it a huge glowing disc
-                hdr_boost: if main && !overlay { SUN_HDR_BOOST } else { 1.0 },
-                ..nfs_renderer::DrawItem::new(mesh, material, m)
-            });
+            let fog_w = if ahead == 1.0 { 0.0 } else { 1.0 };
+            out.push(flare_layer(nfs_renderer::DrawItem::new(mesh, material, m), argb, main, overlay, scale, fog_w));
         }
     }
 
@@ -485,9 +515,11 @@ impl App {
     /// over `article_draws` — the static / mid-ground drawer's 0x450D10, the instance drawer's
     /// 0x450883 within its LOD's part range), the `.scn` GEOM instances' too, through their
     /// instance matrix and their walk entry (`TrackWorld::running_flares`); the blend is the state object's 1, additive (0x4514E7), and the
-    /// depth bias is carried (below). MEDIUM: the row 0x451A57 dots is taken as the
+    /// depth bias is carried (below). In tracked VR only, the lamp plane faces the untracked
+    /// seat and its rotation uses the car's forward axis, independently of head pose.
+    /// MEDIUM: the row 0x451A57 dots is taken as the
     /// camera's forward and the turn's sense as the axis-angle build's (0x539BD0).
-    pub(crate) fn flare_items(&self, out: &mut Vec<nfs_renderer::DrawItem>, fwd: Vec3, right: Vec3, up: Vec3, draws: &[Option<nfs_game::world::ArticleDraw>]) {
+    pub(crate) fn flare_items(&self, out: &mut Vec<nfs_renderer::DrawItem>, view: EffectView, draws: &[Option<nfs_game::world::ArticleDraw>]) {
         let Some(w) = self.world.as_ref() else { return };
         if self.ambient.flare_defs.is_empty() {
             return;
@@ -502,11 +534,8 @@ impl App {
                 continue;
             }
             let d2 = (f.position - cam).length_squared();
-            let dist = f32::from_bits((d2.to_bits() >> 1).wrapping_add(0x1FC0_0000));
-            let facing = -f.direction.dot(fwd);
-            let angle = if def.flags & 4 != 0 { (dist * 3.6 + facing * 120.0).to_radians() } else { 0.0 };
-            let (s, c) = angle.sin_cos();
-            let (r, u) = (right * c + up * s, up * c - right * s);
+            // The depth offset still belongs to the actual viewing camera.
+            let (r, u, normal) = view.flare_axes(d2, f.position, f.direction, def.flags & 4 != 0);
             // the depth bias (0x451AD2…0x451B21): `round(−250000 · cam[+0xC] / d²)`, `d²` the
             // eye-to-flare square distance, unclamped, as Thrash state 0x18 — `b · 2^-15` on the
             // game's screen z `far/(far − near) · (1 − near / Z)` (0x540CE0, `thrash.md` §6d.3, the
@@ -524,7 +553,7 @@ impl App {
                 let Some(&(mesh, material)) = self.draws.flare_sprites.get(name) else { continue };
                 let size = def.sizes[k] * 0.1;
                 let argb = def.colours[k];
-                let m = Mat4::from_cols((r * size).extend(0.0), (u * size).extend(0.0), right.cross(up).extend(0.0), pos.extend(1.0));
+                let m = Mat4::from_cols((r * size).extend(0.0), (u * size).extend(0.0), normal.extend(0.0), pos.extend(1.0));
                 let tint = [((argb >> 16) & 0xFF) as f32 / 255.0, ((argb >> 8) & 0xFF) as f32 / 255.0, (argb & 0xFF) as f32 / 255.0];
                 out.push(nfs_renderer::DrawItem {
                     light: tint,
@@ -657,6 +686,115 @@ impl App {
 /// port's sun-and-ambient term shaded each quad by its own orientation.
 /// ENHANCEMENT E11: how far above white the sun's full colour is drawn in the float scene.
 const SUN_HDR_BOOST: f32 = 2.0;
+
+/// Put both sun layers on one tangent plane in the sky. At 525 m a 64 mm
+/// eye separation gives about 0.13 pixel of disparity at 90° and 2064 px. Each
+/// unit of flare size spans 0.2 pixels in the original 640-wide camera.
+pub(super) fn sky_disc(cam: &Camera, ray: Vec3) -> Option<Mat4> {
+    let dir = ray.try_normalize()?;
+    let right = Vec3::Y.cross(dir).try_normalize().unwrap_or(Vec3::X);
+    let up = dir.cross(right);
+    let distance = cam.far.min(nfs_renderer::VIEW_FAR) * 0.75;
+    let unit = distance * nfs_game::camera::DEFAULT_HALF_ANGLE.to_radians().tan() * 0.2 / 320.;
+    Some(Mat4::from_cols(
+        (right * unit).extend(0.),
+        (up * unit).extend(0.),
+        dir.extend(0.),
+        (cam.position + dir * distance).extend(1.),
+    ))
+}
+
+fn flare_layer(item: nfs_renderer::DrawItem, argb: u32, main: bool, overlay: bool, scale: f32, fog_w: f32) -> nfs_renderer::DrawItem {
+    let tint = [((argb >> 16) & 0xFF) as f32 / 255.0, ((argb >> 8) & 0xFF) as f32 / 255.0, (argb & 0xFF) as f32 / 255.0];
+    let alpha_byte = if scale < 1.0 { (((argb >> 24) & 0xFF) as f64 * scale as f64) as u32 } else { argb >> 24 };
+    nfs_renderer::DrawItem {
+        light: tint,
+        alpha: alpha_byte as f32 / 255.0,
+        layer_light: Some(unlit(tint)),
+        sky_pass: !overlay,
+        main_view_only: main,
+        fog_w,
+        overlay,
+        // 0x45D245 sets Thrash 0x24 to 10 before the overlay only.
+        alpha_test: overlay,
+        alpha_ref: 10,
+        // E11 boosts only the sun itself. A saturated ghost would glow too.
+        hdr_boost: if main && !overlay { SUN_HDR_BOOST } else { 1.0 },
+        ..item
+    }
+}
+
+#[cfg(test)]
+mod lamp_tests {
+    use super::*;
+
+    fn view(head: Quat, seat: Option<(Vec3, Quat)>) -> EffectView {
+        EffectView { forward: head * Vec3::Z, right: head * Vec3::NEG_X, up: head * Vec3::Y, seat }
+    }
+
+    #[test]
+    fn looking_and_leaning_do_not_spin_or_flatten_track_lamps() {
+        let seat = Vec3::new(210.0, 2.0, -80.0);
+        let body = Quat::from_rotation_y(0.78) * Quat::from_rotation_x(0.17);
+        let turned = body * Quat::from_rotation_y(-1.1) * Quat::from_rotation_x(0.3) * Quat::from_rotation_z(0.4);
+        let straight = view(body, Some((seat, body)));
+        let looking = view(turned, Some((seat, body)));
+        for offset in [Vec3::new(-7.0, 4.0, 11.0), Vec3::X, Vec3::Y, Vec3::NEG_Z, Vec3::ZERO] {
+            let pos = seat + body * offset;
+            let leaned = seat + body * Vec3::new(0.23, -0.04, 0.1);
+            let axes = straight.flare_axes(pos.distance_squared(seat), pos, Vec3::NEG_Z, true);
+            assert_eq!(axes, looking.flare_axes(pos.distance_squared(leaned), pos, Vec3::NEG_Z, true));
+            let (r, u, n) = axes;
+            assert!(r.is_normalized() && u.is_normalized() && n.is_normalized());
+            assert!(r.dot(u).abs() < 1e-5);
+            if offset != Vec3::ZERO {
+                assert!(n.dot((seat - pos).normalize()) > 0.9999);
+            }
+        }
+    }
+
+    #[test]
+    fn driving_and_steering_retain_the_original_flag_four_turn() {
+        let lamp = Vec3::Z * 16.0;
+        let plane = view(Quat::IDENTITY, None);
+        let driver = |origin, body| view(Quat::IDENTITY, Some((origin, body)));
+        let start = driver(Vec3::ZERO, Quat::IDENTITY);
+        let axes = start.flare_axes(256.0, lamp, Vec3::NEG_Z, true);
+        assert_eq!(axes, plane.flare_axes(256.0, lamp, Vec3::NEG_Z, true));
+        let expected = (16.0_f32 * 3.6 + 120.0).to_radians();
+        assert!(axes.0.distance(Vec3::new(-expected.cos(), expected.sin(), 0.0)) < 1e-6);
+        let closer = driver(Vec3::Z * 8.0, Quat::IDENTITY);
+        let turned = driver(Vec3::ZERO, Quat::from_rotation_y(0.8));
+        for moved in [closer, turned] {
+            assert!(axes.0.distance(moved.flare_axes(256.0, lamp, Vec3::NEG_Z, true).0) > 0.2);
+        }
+        assert_eq!(start.flare_axes(256.0, lamp, Vec3::NEG_Z, false), (Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z));
+        let flat_turn = view(Quat::from_rotation_z(0.3), None);
+        assert_ne!(axes, flat_turn.flare_axes(256.0, lamp, Vec3::NEG_Z, true));
+    }
+}
+
+#[test]
+fn sun_keeps_its_angular_size_and_axes_when_looking_around() {
+    let cam = Camera { position: Vec3::ZERO, far: 700., ..Camera::default() };
+    let moved = Camera {
+        position: Vec3::new(0.23, -0.04, 0.1),
+        target: Vec3::new(1., 0.5, 0.8),
+        up: Vec3::new(-0.3, 0.9, -0.2),
+        fov_y_radians: 2.3,
+        ..cam
+    };
+    for ray in [Vec3::Z, Vec3::new(63., 2., 98.), Vec3::Y] {
+        let a = sky_disc(&cam, ray).unwrap();
+        let b = sky_disc(&moved, ray).unwrap();
+        assert_eq!((a.x_axis, a.y_axis), (b.x_axis, b.y_axis));
+        let (x, y) = (a.x_axis.truncate(), a.y_axis.truncate());
+        assert!((x.length() - y.length()).abs() < 1e-6);
+        assert!(x.cross(y).normalize().distance(ray.normalize()) < 1e-6);
+        assert!((b.w_axis.truncate() - moved.position).normalize().distance(ray.normalize()) < 1e-6);
+    }
+    assert!(sky_disc(&cam, Vec3::ZERO).is_none());
+}
 
 /// The sun's `flare.dat` record: the FourCC `anus` as stored (0x460289 pushes `[0x5CF52C]` =
 /// 0x73756E61 to 0x452260), its layers `SUNA` and `BLUR`.

@@ -387,7 +387,7 @@ fn run() -> Result<()> {
     let car = CarAssets::load(&paths, car_name)?;
     // simulation variant: catalogue entry whose model matches, else "<car>coupe36"-style guess
     let catalog = nfs_formats::fedata::parse_car_catalog(&std::fs::read(
-        paths.fe_data().join("Data").join("nfs5.car"),
+        paths.fe_table("nfs5.car"),
     )?)?;
     // a replay's car is its record (`replay_car_record`: the catalogue's of `car_id` under the file's own fields): its body style and roof — the
     // model's box, wheels and heights the physics builds the car from — as the live race's car had
@@ -412,7 +412,7 @@ fn run() -> Result<()> {
                     match nfs_game::config::cfg().nfs_test_own_parts.as_str() {
                         Some(v) => {
                             let ids: Vec<i16> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-                            let table = nfs_formats::career::parse_parts(&std::fs::read(paths.fe_data().join("Data").join("nfs5.prt"))?)?;
+                            let table = nfs_formats::career::parse_parts(&std::fs::read(paths.fe_table("nfs5.prt"))?)?;
                             let swaps: Vec<[i16; 3]> = table.iter().filter(|p| ids.contains(&p.id)).flat_map(|p| p.geometry_swaps.iter().copied()).collect();
                             tracing::info!(?swaps, "TEST GLUE: the own parts' style overlay");
                             car.with_style_overlay(swaps)
@@ -480,7 +480,7 @@ fn run() -> Result<()> {
             // no garage record and no parts of its own: a fresh `FECar` (0x4EE9A0 stock parts, 0x4EED2D
             // neutral sliders) — same as `load_career_race`'s
             let stock_ids: Vec<i16> = catalog_by_sim(&catalog, &sim_name).map(|c| c.stock_parts.clone()).unwrap_or_default();
-            let table = nfs_formats::career::parse_parts(&std::fs::read(paths.fe_data().join("Data").join("nfs5.prt")).unwrap_or_default()).unwrap_or_default();
+            let table = nfs_formats::career::parse_parts(&std::fs::read(paths.fe_table("nfs5.prt")).unwrap_or_default()).unwrap_or_default();
             nfs_game::career::fold_fresh_car(&mut specs, &stock_ids, &table, &family, cli_automatic);
         } else {
             specs.apply_parts(&r.parts.iter().collect::<Vec<_>>(), &family);
@@ -496,7 +496,7 @@ fn run() -> Result<()> {
         // no career request: this CLI/replay invocation's car races on its stock parts
         // (`specs.rs:49`, 0x4EE9A0's unconditional fit at `FECar::init`)
         let stock_ids: &[i16] = car_rec.map(|c| c.stock_parts.as_slice()).unwrap_or_default();
-        let parts_table = nfs_formats::career::parse_parts(&std::fs::read(paths.fe_data().join("Data").join("nfs5.prt")).unwrap_or_default()).unwrap_or_default();
+        let parts_table = nfs_formats::career::parse_parts(&std::fs::read(paths.fe_table("nfs5.prt")).unwrap_or_default()).unwrap_or_default();
         let family = car_rec.map(|c| c.sim_family.clone()).unwrap_or_default();
         // the stock parts (0x4EE9A0) and the constructor's neutral sliders (0x4EED2D) through 0x49CB50;
         // `.TRANSMISSION` is the gearbox option (`cli_automatic` above: `Car.Transmission` index >= 1 = automatic)

@@ -105,6 +105,11 @@ fn new_model() -> Model {
     m
 }
 
+/// Quest uses SDL only for setup in its own process. Playing always enters QuestRace.
+fn quest_installer() -> bool {
+    cfg!(feature = "quest") && std::env::var_os("NFS5_QUEST_INSTALL").is_some()
+}
+
 /// Runs the screen to its end.
 pub(crate) fn run(cli: &Cli) -> Result<Outcome> {
     if let Some(state) = cli.setup_shot.as_deref() {
@@ -136,7 +141,7 @@ pub(crate) fn run(cli: &Cli) -> Result<Outcome> {
     if let Some(w) = app.worker.as_mut() {
         w.join();
     }
-    let outcome = app.outcome;
+    let outcome = if quest_installer() { Outcome::Quit } else { app.outcome };
     // the picked file / folder's access, once its import is over
     #[cfg(target_os = "ios")]
     ios::stop_access();
@@ -256,7 +261,11 @@ impl SetupApp {
     fn frame(&mut self, el: &ActiveEventLoop) {
         // the first frame of a scripted run presses its button
         if let Some(a) = self.auto.take() {
-            if a == "receive" {
+            if a == "folder" && self.model.pick_dir {
+                self.model.press(Btn::PickFolder);
+            } else if a == "file" && self.model.pick_file {
+                self.model.press(Btn::PickFile);
+            } else if a == "receive" {
                 self.model.press(Btn::Receive);
             } else if let Some(p) = a.strip_prefix("import:") {
                 self.model.dropped(PathBuf::from(p));

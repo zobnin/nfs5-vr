@@ -62,7 +62,7 @@ unsafe extern "C" fn answered(_userdata: *mut c_void, filelist: *const *const c_
 struct Filters([SDL_DialogFileFilter; 1]);
 // SAFETY: two pointers to static C strings, never written
 unsafe impl Sync for Filters {}
-static FILTERS: Filters = Filters([SDL_DialogFileFilter { name: c"ZIP / ISO".as_ptr(), pattern: c"zip;iso".as_ptr() }]);
+static FILTERS: Filters = Filters([SDL_DialogFileFilter { name: c"ZIP / ISO / BIN".as_ptr(), pattern: c"zip;iso;bin".as_ptr() }]);
 
 /// Opens the system's dialog for a file (`folder` false: a ZIP / ISO) or a folder; the answer comes through [`take_results`].
 pub fn pick(folder: bool) {

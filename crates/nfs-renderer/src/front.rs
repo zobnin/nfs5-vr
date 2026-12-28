@@ -324,6 +324,8 @@ impl Renderer {
     /// Move the encode / submit / present of every frame to a render thread of its own. From here
     /// [`Self::render`] hands the frame over and returns; the pixels drawn for a scene are the same.
     pub fn enable_render_thread(&mut self) {
+        #[cfg(all(target_os = "android", feature = "quest"))]
+        if self.core.as_ref().is_some_and(|c| c.quest.is_some()) { return; }
         if self.worker.is_some() || self.headless {
             return;
         }
@@ -344,6 +346,115 @@ impl Renderer {
             })
             .expect("render thread");
         self.worker = Some(Worker { tx: Some(tx), rx, handle: Some(handle), in_flight: false });
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_eye_size(&self) -> Option<(u32, u32)> {
+        Some(self.core.as_ref()?.quest.as_ref()?.eye_size())
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_frame_interval(&self) -> Option<std::time::Duration> {
+        Some(self.core.as_ref()?.quest.as_ref()?.clock.delta)
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_fps(&self) -> Option<u32> {
+        self.core.as_ref()?.quest.as_ref()?.clock.fps
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_modes(&self) -> Option<&crate::QuestModes> {
+        Some(&self.core.as_ref()?.quest.as_ref()?.modes)
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_pulse(&mut self, hands: [f32; 2], ms: u32, impact: bool) {
+        if let Some(xr) = self.core.as_mut().and_then(|core| core.quest.as_mut()) {
+            xr.pulse(hands, ms, impact);
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_stop_feedback(&mut self) {
+        if let Some(xr) = self.core.as_mut().and_then(|core| core.quest.as_mut()) {
+            xr.stop_feedback();
+        }
+    }
+
+    #[cfg(all(target_os = "android", feature = "quest"))]
+    pub fn quest_begin(&mut self, mode: crate::QuestView, settings: &mut crate::QuestDisplay) -> Result<Option<crate::QuestInput>> {
+        let aspect = self.aspect();
+        let Some(core) = self.core.as_mut() else { return Ok(None) };
+        let Some(xr) = core.quest.as_mut() else { return Ok(None) };
+        let previous = xr.eye_size();
+        let input = xr.begin(mode, aspect, settings)?;
+        if previous != xr.eye_size() {
+            core.release_eye_targets(previous);
+        }
+        Ok(Some(input))
+    }
+
+    /// Off-axis clip transforms for visibility decisions affecting both eyes.
+    #[cfg(feature = "quest")]
+    pub fn quest_clip_matrices(&self) -> Option<[glam::Mat4; 2]> {
+        let core = self.core.as_ref()?;
+        let views = core.preview;
+        #[cfg(target_os = "android")]
+        let views = core.quest.as_ref().and_then(|xr| xr.projected_views()).or(views);
+        Some(views?.map(|v| v.projection * v.camera.view()))
+    }
+
+    #[cfg(feature = "quest")]
+    pub fn quest_sun_point(&self, centre: glam::Vec3) -> Option<[f32; 2]> {
+        let core = self.core.as_ref()?;
+        #[cfg(target_os = "android")]
+        if let Some(xr) = core.quest.as_ref() {
+            return xr.sun_point(centre);
+        }
+        core.preview?[0].sun_point(centre)
+    }
+
+    /// Only a live race takes over the camera. A finish can switch to
+    /// playback after input polling, before this frame has been submitted.
+    #[cfg(feature = "quest")]
+    pub fn quest_camera(&mut self, seat: glam::Vec3, body: glam::Quat, far: f32, flat: bool, mirror: bool) -> Option<Camera> {
+        use crate::quest_pose::{Eye, Seat};
+        if flat {
+            // Scripted races may prepare several views before a readback.
+            // Drop the last cockpit pair even if it was never consumed.
+            self.core.as_mut()?.preview = None;
+            return None;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let aspect = self.aspect();
+            if let Some(xr) = self.core.as_mut()?.quest.as_mut() {
+                return xr.camera(seat, body, far, aspect, mirror);
+            }
+        }
+        if std::env::var("NFS5_VR_PREVIEW").as_deref() != Ok("1") { return None; }
+        let eyes = [-1.0, 1.0].map(|sign| Eye {
+            position: glam::Vec3::X * (sign * 0.032),
+            orientation: glam::Quat::IDENTITY,
+            tangents: [-1.0 + sign * 0.08, 1.0 + sign * 0.08, -1.0, 1.0],
+        });
+        // Preview a glance from the centred driving position. Rotate the IPD
+        // baseline along with the head, just like the runtime's two eye poses.
+        let centred = Seat::recenter(eyes);
+        let angle = |key| std::env::var(key).ok().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.).to_radians();
+        let turn = glam::Quat::from_rotation_y(-angle("NFS5_PREVIEW_YAW"))
+            * glam::Quat::from_rotation_x(angle("NFS5_PREVIEW_PITCH"))
+            * glam::Quat::from_rotation_z(angle("NFS5_PREVIEW_ROLL"));
+        // Metres right, up and forward from the recentered seat.
+        let offset = std::env::var("NFS5_PREVIEW_OFFSET").ok().and_then(|s| {
+            let mut xyz = s.split(',').map(|v| v.trim().parse::<f32>().ok());
+            Some(glam::Vec3::new(xyz.next()??, xyz.next()??, -xyz.next()??))
+        }).filter(|v| v.is_finite()).unwrap_or_default();
+        let eyes = eyes.map(|e| Eye { position: offset + turn * e.position, orientation: turn, ..e });
+        let pair = centred.project(eyes, seat, body, far, self.aspect(), mirror);
+        self.core.as_mut()?.preview = Some(pair.views);
+        Some(pair.centre)
     }
 
     pub fn render_thread(&self) -> bool {
@@ -1300,7 +1411,18 @@ impl Renderer {
     /// bias: `None` for the main view's 700, the rear view's 65000 (0x4691D0). The pass is recorded
     /// in the command list and runs, in its place in the order, when the frame is encoded.
     pub fn render_offscreen(&mut self, scene: &Scene, camera: &Camera, spec: OffscreenSpec) -> TextureId {
-        self.check_scene(scene, "offscreen");
+        self.record_offscreen(scene.clone_without_sprites(), camera, spec)
+    }
+
+    /// A sprite-only instrument display, drawn once into a texture shared by both eyes.
+    #[cfg(feature = "quest")]
+    pub fn render_dashboard(&mut self, sprites: Vec<crate::Sprite>, width: u32, height: u32, reuse: Option<TextureId>) -> TextureId {
+        self.record_offscreen(Scene { sprites, ..Scene::default() }, &Camera::default(),
+            OffscreenSpec { width, height, reuse, clear_colour: None, depth_far: None })
+    }
+
+    fn record_offscreen(&mut self, scene: Scene, camera: &Camera, spec: OffscreenSpec) -> TextureId {
+        self.check_scene(&scene, "offscreen");
         let OffscreenSpec { width, height, reuse, clear_colour, depth_far } = spec;
         let (width, height) = (width.max(1), height.max(1));
         let id = match reuse.filter(|t| self.offscreen.get(&t.0).is_some_and(|(w, h)| *w == width && *h == height)) {
@@ -1316,7 +1438,7 @@ impl Renderer {
                 id
             }
         };
-        self.rec(Cmd::Offscreen(Box::new(OffscreenJob { scene: scene.clone_without_sprites(), camera: *camera, width, height, reuse, clear: clear_colour, depth_far, id })));
+        self.rec(Cmd::Offscreen(Box::new(OffscreenJob { scene, camera: *camera, width, height, reuse, clear: clear_colour, depth_far, id })));
         self.list.barrier = self.list.cmds.len();
         id
     }

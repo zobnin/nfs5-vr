@@ -8,6 +8,12 @@ impl App {
     /// left the window blank for the whole front end.
     // PORT-DEVIATION D5 (RE/notes/PORT-DEVIATIONS.md): NFS_RENDER_THREAD=1 moves encode/submit/present to a thread, off by default; the original renders through dx7z.dll on its main thread.
     pub(crate) fn draw_frame(&mut self) {
+        self.draw_frame_timed(#[cfg(feature = "quest")] None);
+    }
+
+    pub(super) fn draw_frame_timed(&mut self, #[cfg(feature = "quest")] mut recording: Option<&mut super::events::quest_trace::Recording>) {
+        #[cfg(feature = "quest")]
+        if let Some(t) = &mut recording { t.mark(0); }
         // the encode / submit / present of each frame on a render thread of its own (`nfs-renderer`'s
         // `front.rs`), from the first live frame on: `NFS_RENDER_THREAD=1` on (default off: on a
         // 120 Hz vsync-bound machine it adds frame-time jitter and gains nothing, `RE/notes/PERF.md` PH)
@@ -46,9 +52,15 @@ impl App {
             r.set_trilinear(trilinear);
             r.set_fakesort_mode(fakesort_mode);
         }
+        #[cfg(feature = "quest")]
+        if let Some(t) = &mut recording { t.mark(1); }
         self.render_mirror();
         // ENHANCEMENT E8: the environment faces for this frame (`reflections.rs`), `scene.refl` = 0 otherwise
+        #[cfg(feature = "quest")]
+        if let Some(t) = &mut recording { t.mark(2); }
         self.render_reflections();
+        #[cfg(feature = "quest")]
+        if let Some(t) = &mut recording { t.mark(3); }
         // the front end's idle redraw (`idle.rs`): the frame the window already shows is not
         // rendered or presented again
         let idle = self.fe_frame_unchanged();
@@ -83,6 +95,8 @@ impl App {
                 tracing::error!(error = %e, "render failed");
             }
         }
+        #[cfg(feature = "quest")]
+        if let Some(t) = &mut recording { t.mark(4); }
         if let Some((out, last)) = window_shot {
             self.window_shot_write(&out, last, frame_px.take(), &render_cam);
         }
@@ -268,7 +282,16 @@ impl App {
         // above take the first layer's (0x4D63C0 / 0x4D6300), so a frozen one would hold them
         self.fe_layers_tick(dt_ms);
         // while 0x4D2850 drops the moves the widgets keep their pointer (`fe_input_swallowed`)
-        let swallowed = self.fe_input_swallowed();
+        let modal = self.fe.dialog.is_some();
+        let swallowed = modal || self.fe_input_swallowed();
+        if modal {
+            // A parked ray must not restore the car's hover on the next tick.
+            self.fe.last_hover = None;
+            for l in [&mut self.fe.layout_preview, &mut self.fe.layout_bottom].into_iter().flatten() {
+                l.set_cursor(None);
+                l.set_pressed(false);
+            }
+        }
         if let Some(l) = self.fe.layout_preview.as_mut() {
             // hand the screen the pointer, so its widgets can pick their `hover` state (§4.39)
             if swallowed {
@@ -298,7 +321,9 @@ impl App {
                 b.set_cursor(self.fe.cursor);
             }
         }
-        self.fe_held_repeats(dt_ms);
+        if !modal && self.fe.mouse_down {
+            self.fe_held_repeats(dt_ms);
+        }
         // and the movies on it, which need the renderer to put each frame in its texture
         if let (Some(l), Some(r)) = (self.fe.layout_preview.as_mut(), self.renderer.as_mut()) {
             l.advance_movies(r, dt_ms, self.snd.audio.as_ref(), self.snd.registry_music_level);
@@ -317,8 +342,8 @@ impl App {
         // A held `FeListScrollBar` arrow (an open combo's or a list box's) repeats — `FeListScrollBar` slot 19
         // fires again each time `0x4DB1D0`'s `[+0xEC] == [+0xF0]` (the same 150 ms timer), off
         // the direction the press already latched (`[+0xDC]`); the release (0x4DB180) is
-        // `combo_arrow_repeat = None` below, at the button-up handler that already clears
-        // `combo_drag`. `combo_scroll_press` itself is the one-step body (§4.101),
+        // handled by fe_end_pointer_capture along with combo_drag.
+        // `combo_scroll_press` itself is the one-step body (§4.101),
         // reused here exactly as the press already calls it once immediately.
         if let Some((index, region, ref mut acc)) = self.fe.combo_arrow_repeat {
             let (steps, new_acc) = nfs_game::layout::repeat_steps(*acc, dt_ms, SCROLL_REPEAT_MS);

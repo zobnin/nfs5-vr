@@ -158,7 +158,7 @@ impl App {
     /// 0x4EEDA0 as `.COLOUR`. `draw` is that generator; a caller that only wants the model
     /// list passes one it does not mind spending.
     pub(super) fn net_traffic_cars(&self, track: &str, count: u32, draw: &mut impl FnMut() -> u32) -> Vec<nfs_net::options::TrafficCar> {
-        let trk = std::fs::read(self.paths.fe_data().join("Data").join("nfs5.trk"))
+        let trk = std::fs::read(self.paths.fe_table("nfs5.trk"))
             .ok()
             .and_then(|d| nfs_formats::career::parse_track_table(&d).ok())
             .unwrap_or_default();

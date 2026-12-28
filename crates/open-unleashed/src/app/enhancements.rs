@@ -306,7 +306,11 @@ impl App {
         if self.enh_mode == Mode::HardOriginal {
             return;
         }
-        let (show, stash) = enhanced::ab_toggle(self.enh, self.enh_stash);
+        let (show, stash) = if nfs_renderer::quest_active() && self.enh_stash.is_none() && !self.enh.any_on() {
+            (Enhancements::preset_defaults(), Some(self.enh))
+        } else {
+            enhanced::ab_toggle(self.enh, self.enh_stash)
+        };
         self.enh_stash = stash;
         // PORT-DEVIATION D63: the message says what the press left on the screen
         self.panel_toast(show.any_on(), false);
@@ -349,8 +353,8 @@ impl App {
     }
 
 
-    /// The menu's «по умолчанию»: every entry at its default level.
+    /// Restore the same graphics preset as a clean launch on this platform.
     pub(crate) fn enh_all_defaults(&mut self) {
-        self.enh_apply(Enhancements::all());
+        self.enh_apply(Enhancements::preset_defaults());
     }
 }

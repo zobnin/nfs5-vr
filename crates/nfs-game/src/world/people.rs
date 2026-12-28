@@ -165,7 +165,7 @@ pub(super) struct TrackPerson {
     pub(super) vert_frames: u32,
     pub(super) meshes: Vec<PersonMesh>,
     /// the game tick the meshes were last written for
-    pub(super) shown: Option<u32>,
+    pub(super) shown: Option<f32>,
     /// the sphere centre the ref was last registered / compared with (as [`AnimArticle::registered`])
     pub(super) registered: Vec3,
 }
@@ -176,10 +176,14 @@ pub(super) struct TrackPerson {
 /// to an `f32` (0x45054B); the 64-bit double holds the exact quotient's first 53 bits, ample for an
 /// `f32` result.
 pub fn vert_frame_blend(tick: u32, ticks_per_vert_frame: u32, frames: u32) -> (usize, usize, f32) {
-    let tpvf = ticks_per_vert_frame.max(1);
+    vert_frame_blend_at(f64::from(tick), ticks_per_vert_frame, frames)
+}
+
+fn vert_frame_blend_at(tick: f64, ticks_per_vert_frame: u32, frames: u32) -> (usize, usize, f32) {
     let n = frames.max(1);
-    let q = tick / tpvf;
-    let f = (f64::from(tick) / f64::from(tpvf) - f64::from(q)) as f32;
+    let frame = tick / f64::from(ticks_per_vert_frame.max(1));
+    let q = frame as u32;
+    let f = (frame - f64::from(q)) as f32;
     ((q % n) as usize, (q.wrapping_add(1) % n) as usize, f)
 }
 
@@ -264,6 +268,10 @@ impl TrackWorld {
     /// 0x4780C0), and each morphing item's vertices blended by 0x450380 (the module doc). Drawing
     /// only: nothing here is read by the simulation.
     pub fn animate_people(&mut self, r: &mut Renderer, tick: u32) {
+        self.animate_people_at(r, tick as f32);
+    }
+
+    pub fn animate_people_at(&mut self, r: &mut Renderer, tick: f32) {
         for k in 0..self.people.len() {
             let p = &mut self.people[k];
             if p.shown == Some(tick) {
@@ -274,7 +282,7 @@ impl TrackWorld {
                 Some(t) => p.instance * sample_piece(t, p.seconds_per_frame, p.flags, p.heading, Vec3::ZERO, tick).0,
                 None => p.instance,
             };
-            let (i, j, f) = vert_frame_blend(tick, p.ticks_per_vert_frame, p.vert_frames);
+            let (i, j, f) = vert_frame_blend_at(f64::from(tick), p.ticks_per_vert_frame, p.vert_frames);
             for pm in &mut p.meshes {
                 let (Some(a), Some(b)) = (pm.frames.get(i), pm.frames.get(j)) else { continue };
                 for (v, (pa, pb)) in pm.scratch.iter_mut().zip(a.iter().zip(b)) {
@@ -310,6 +318,7 @@ mod people_tests {
     /// fraction steps by an eighth.
     #[test]
     fn the_frame_pair_follows_the_game_tick() {
+        assert_eq!(vert_frame_blend_at(87.5, 8, 11), (10, 0, 0.9375));
         assert_eq!(vert_frame_blend(0, 8, 11), (0, 1, 0.0));
         assert_eq!(vert_frame_blend(12, 8, 11), (1, 2, 0.5));
         // q = 87 → i = 87 mod 11 = 10, j = 88 mod 11 = 0

@@ -88,6 +88,10 @@ impl App {
 
     pub(crate) fn set_accessor(&mut self, name: &str, delta: i32) {
         let base = name.split_once('(').map(|(b, _)| b.trim()).unwrap_or(name);
+        #[cfg(feature = "quest")]
+        if self.quest_step_display(base, delta) {
+            return;
+        }
         // the seven colour lists step through the colour accessor's own slots (§4.171.5)
         if COLOUR_ACCESSORS.contains(&base) {
             self.colour_step(base, delta);
@@ -146,6 +150,11 @@ impl App {
             if base == "Audio.Quality" {
                 self.snd.audio_settings.audio_quality = next as u8;
                 self.apply_audio_quality();
+                return;
+            }
+            #[cfg(feature = "quest")]
+            if nfs_renderer::quest_active() && base == choice::GRAPHICS_LENS_FLARE {
+                self.quest_set_flare(next != 0);
                 return;
             }
             self.choices.insert(Self::choice_slot(base, key).to_string(), next);
@@ -381,7 +390,7 @@ impl App {
                 // read off `self.paths` (disjoint from `self.fe`, which `m` borrows) — here, for
                 // this arm alone: it used to read and parse `nfs5.car` on every step of any
                 // accessor of this function
-                let default_colour = default_paint_colour(&nfs_formats::fedata::parse_car_catalog(&std::fs::read(self.paths.fe_data().join("Data").join("nfs5.car")).unwrap_or_default()).unwrap_or_default());
+                let default_colour = default_paint_colour(&nfs_formats::fedata::parse_car_catalog(&std::fs::read(self.paths.fe_table("nfs5.car")).unwrap_or_default()).unwrap_or_default());
                 m.car_idx = step(m.car_idx, m.cars.len());
                 m.paint_idx = m.cars.get(m.car_idx).map(|c| default_paint_row(default_colour, &c.paint_sets)).unwrap_or(0);
                 m.paint_custom = None;
@@ -423,12 +432,11 @@ impl App {
     }
 
     pub(crate) fn open_layout(&mut self, name: &str) {
-        // `FEChronicleScreen`'s constructor sets `Chronicle.Year` to the group's earliest year
-        // (0x506E35…0x506E98), and a new screen object has no drag in flight
+        // A held arrow or slider belongs to the outgoing screen.
+        self.fe_end_pointer_capture();
+        // FEChronicleScreen starts at the group's earliest year (0x506E35…0x506E98).
         if name.eq_ignore_ascii_case("chronicle") {
             self.fe.chronicle_year_idx = None;
-            self.fe.chronicle_slider_drag = None;
-            self.fe.carsetup_slider_drag = None;
         }
         // The bar's own construction (0x4D7E70, called at 0x4D39C4) precedes the first layout's
         // (0x4D67D0, both in 0x4D3420's preamble — `RE/notes/layouts.md`'s "The loading steps"),
@@ -654,6 +662,10 @@ impl App {
     /// Everything a screen on show is bound to: the network lobby for the comms screens and the
     /// widgets' data. Run after an open, and when a closed layer uncovers the screen under it.
     fn fe_bind_screen(&mut self, name: &str) {
+        #[cfg(feature = "quest")]
+        if nfs_renderer::quest_active() && name.eq_ignore_ascii_case("options") {
+            self.quest_prepare_controls();
+        }
         // the screen becomes the one in use: `INUSE` reaches the HUD widget of `display.lay`'s
         // panel (slot 21 0x4CB650, N02)
         if name.eq_ignore_ascii_case("options") || name.eq_ignore_ascii_case("display") {

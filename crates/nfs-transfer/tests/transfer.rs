@@ -57,6 +57,22 @@ fn write_set(root: &Path, big: usize) {
     std::fs::write(root.join("GameData/Music/big.bin"), v).unwrap();
 }
 
+#[test]
+fn missing_movies_are_optional_but_track_data_is_required() {
+    let root = scratch("no-movies");
+    write_set(&root, 0);
+    let movie = root.join("FEData/Movies/ch1.mad");
+    std::fs::write(&movie, b"broken").unwrap();
+    assert!(!validate(&DirSource::scan(&root).unwrap()).is_ok());
+    std::fs::remove_file(movie).unwrap();
+    let report = validate(&DirSource::scan(&root).unwrap());
+    assert!(report.is_ok(), "{:?}", report.errors);
+    assert!(report.warnings.iter().any(|s| s.contains("FEData/Movies")));
+    std::fs::remove_file(root.join("GameData/Track/alps.crp")).unwrap();
+    assert!(!validate(&DirSource::scan(&root).unwrap()).is_ok());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
     let src = DirSource::scan(root).unwrap();
     src.files()
@@ -83,7 +99,11 @@ fn start_receiver(dest: &Path) -> Running {
 
 /// `cancel_at_manifest`: the receiver cancels itself the moment the manifest has arrived (a deterministic "cancel on the device").
 fn start_receiver_with(dest: &Path, cancel_at_manifest: bool) -> Running {
-    let mut rx = Receiver::bind(ReceiverConfig::new(dest, "Test device")).unwrap();
+    run_receiver(ReceiverConfig::new(dest, "Test device"), cancel_at_manifest)
+}
+
+fn run_receiver(config: ReceiverConfig, cancel_at_manifest: bool) -> Running {
+    let mut rx = Receiver::bind(config).unwrap();
     let (port, code) = (rx.port(), rx.code().to_string());
     let (tx, events) = channel();
     let cancel = CancelToken::new();
@@ -202,6 +222,38 @@ fn a_set_arrives_byte_identical_and_validates() {
     let l = last.unwrap();
     assert_eq!(l.bytes_done, l.bytes_total);
     assert!(!dest.with_file_name("game.incoming").exists());
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn supplemental_transfer_preserves_disc_files_and_prefers_incoming_patches() {
+    let tmp = scratch("supplement");
+    let incoming = tmp.join("incoming");
+    let dest = tmp.join("game");
+    let movie = "FEData/Movies/ch1.mad";
+    write_set(&incoming, 0);
+    std::fs::remove_file(incoming.join(movie)).unwrap();
+    std::fs::write(incoming.join("GameData/Track/PATCH.dat"), b"new").unwrap();
+    let src = DirSource::scan(&incoming).unwrap();
+    for preserve in [true, false] {
+        write_set(&dest, 0);
+        std::fs::write(dest.join("GameData/Track/patch.dat"), b"old").unwrap();
+        std::fs::write(dest.join("GameData/Track/extra.dat"), b"disc").unwrap();
+        let mut config = ReceiverConfig::new(&dest, "Test device");
+        std::fs::rename(dest.join("GameData"), dest.join("GameData.old-1234abcd")).unwrap();
+        config.preserve_installed = preserve;
+        let r = run_receiver(config, false);
+        send(&src, &addr(r.port), &r.code, &opts(), &mut |_| {}, &CancelToken::new()).unwrap();
+        let report = r.handle.join().unwrap().unwrap();
+        assert!(report.is_ok());
+        assert_eq!(report.files, src.files().len() + if preserve { 2 } else { 0 });
+        assert_eq!(dest.join(movie).is_file(), preserve);
+        assert_eq!(dest.join("GameData/Track/extra.dat").is_file(), preserve);
+        assert_eq!(std::fs::read(dest.join("GameData/Track/PATCH.dat")).unwrap(), b"new");
+        let patches = std::fs::read_dir(dest.join("GameData/Track")).unwrap()
+            .flatten().filter(|e| e.file_name().eq_ignore_ascii_case("patch.dat")).count();
+        assert_eq!(patches, 1);
+    }
     std::fs::remove_dir_all(tmp).unwrap();
 }
 

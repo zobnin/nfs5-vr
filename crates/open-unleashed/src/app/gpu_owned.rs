@@ -80,6 +80,8 @@ impl App {
         self.road.police_models.clear();
         // the HUD is the race's (0x425330 deletes it with the race; the next race loads its own)
         self.hud = None;
+        #[cfg(feature = "quest")]
+        self.touch.cockpit.end_race();
         let d = &mut self.draws;
         d.skid_pool.clear();
         d.particle_draw = None;

@@ -20,8 +20,10 @@ required-features = ["android"]
 
 [features]
 android = []
+quest = ["android", "nfs-renderer/quest", "dep:serde_json"]
 
 [dependencies]
+serde_json = { version = "1", optional = true }
 nfs-assets.workspace = true
 nfs-formats.workspace = true
 nfs-renderer.workspace = true

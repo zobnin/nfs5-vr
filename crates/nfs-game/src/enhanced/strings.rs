@@ -24,6 +24,11 @@ pub const STR_AUTO_NET: u32 = STRING_BASE + 12;
 /// PORT-DEVIATION D72: the Quick Race police row's caption and its hint (present in every run, [`with_police`]).
 pub const STR_POLICE: u32 = STRING_BASE + 5000;
 pub const STR_POLICE_HELP: u32 = STRING_BASE + 5001;
+pub const STR_QUEST_RATE: u32 = STRING_BASE + 5002;
+pub const STR_QUEST_RATE_HELP: u32 = STRING_BASE + 5003;
+pub const STR_QUEST_FPS: u32 = STRING_BASE + 5004;
+pub const STR_QUEST_FPS_HELP: u32 = STRING_BASE + 5005;
+pub const STR_QUEST_SIZE_HELP: u32 = STRING_BASE + 5006;
 /// Row `i`'s caption is `STR_NAME + i`, its help `STR_HELP + i`.
 pub const STR_NAME: u32 = STRING_BASE + 100;
 pub const STR_HELP: u32 = STRING_BASE + 200;
@@ -225,7 +230,22 @@ pub fn with_police(mut s: Strings) -> Strings {
 /// The front end's strings as a run uses them: [`with_extras`] when the front-end additions exist in this run
 /// ([`super::enabled`]), else the original's with the police row's two ([`with_police`], every run).
 pub fn port_strings(s: Strings) -> Strings {
-    if super::enabled() { with_extras(s) } else { with_police(s) }
+    let mut s = if super::enabled() { with_extras(s) } else { with_police(s) };
+    if nfs_renderer::quest_active() {
+        let ru = is_russian(&s);
+        for (id, en, rus) in [
+            (STR_QUEST_RATE, "refresh rate", "частота экрана"),
+            (STR_QUEST_RATE_HELP, "Request a headset refresh rate", "Частота обновления экрана шлема"),
+            (STR_QUEST_FPS, "FPS counter", "счётчик FPS"),
+            (STR_QUEST_FPS_HELP, "Show the game's frame rate during a race", "Показывать частоту кадров игры в заезде"),
+            (STR_QUEST_SIZE_HELP, "Rendering resolution per eye", "Разрешение рендеринга на глаз"),
+        ] {
+            let t = text_row(en, rus, ru);
+            s.fe_by_id.insert(id, t.clone());
+            s.by_id.insert(id, t);
+        }
+    }
+    s
 }
 
 /// The original's strings plus the port's own ([`STRING_BASE`] and up), in the install's language.

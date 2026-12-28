@@ -41,7 +41,11 @@ impl App {
     /// 240 × 84 on the window's scale, cleared to the sky record's group B (0x459A70 under
     /// `[0x627F43] & 0x10`; 0xFF77BBFF, the view's constructor colour, only without a `.bin`).
     pub(crate) fn render_mirror(&mut self) {
-        let Some(cam) = self.refl.rear_mirror else { return };
+        let Some(cam) = self.refl.rear_mirror else {
+            #[cfg(feature = "quest")]
+            self.touch.cockpit.reset_capture();
+            return;
+        };
         // TEST GLUE (CPU-FRAME, `NFS_CPU_FRAME=1`): the mirror's CPU time
         let _cpu = nfs_renderer::cpu_span("app: mirror");
         // **The reflection** (PA-MIRROR): the camera build 0x464F80 ends (0x46537B…0x4653A8) with `al = ([0x65742C] != 0)`,
@@ -62,7 +66,7 @@ impl App {
         // the frame's options as the main pass read them (`RenderOptions`)
         let opts = self.dyn_pose.map_or_else(|| crate::app::render_scene::RenderOptions::read(self), |p| p.opts);
         // the tray's 240 × 84 **pixels** (constant, the port's HiDPI mapping), times the HiDPI scale
-        let k = self.hud_geometry().2;
+        let k = if nfs_renderer::quest_active() { 4.0 } else { self.hud_geometry().2 };
         let (w, h) = ((MIRROR_TRAY.0 * k).round() as u32, (MIRROR_TRAY.1 * k).round() as u32);
         // the pass's frustum (its walk's and its cars'): the eye and axes the rear build gives, the tray's aspect
         let view = {
@@ -72,6 +76,29 @@ impl App {
             let tan_v = (cam.fov_y_radians * 0.5).tan();
             nfs_game::world::CullView { eye: cam.position, forward, right, up, tan_h: tan_v * (MIRROR_TRAY.0 / MIRROR_TRAY.1), tan_v, near: cam.near, draw: (self.draw_distance / MIRROR_DRAW_DIV).max(MIRROR_DRAW_MIN), reach: 1.0 }
         };
+        // Decide before building any render lists. A skipped capture still
+        // counts as a walk for article registration and particle lifetimes.
+        #[cfg(feature = "quest")]
+        let mut scissor = None;
+        #[cfg(feature = "quest")]
+        let refresh = self.quest_refresh_mirror(&mut scissor, (w, h));
+        #[cfg(not(feature = "quest"))]
+        let refresh = true;
+        if let Some(world) = self.world.as_mut() {
+            self.walk_calls = self.walk_calls.wrapping_add(1);
+            if self.walk_calls & 7 == 0 {
+                world.reregister_articles();
+            }
+            if refresh || self.track_particles.as_ref().is_some_and(|p| p.systems() != 0) {
+                world.article_draws_into(&view, &mut self.scratch.mirror_draws);
+                if let Some(p) = self.track_particles.as_mut() {
+                    p.draw(self.draw_distance, |e| world.effect_run(&self.scratch.mirror_draws, e.article, e.part, 3));
+                }
+            }
+        }
+        if !refresh {
+            return;
+        }
         // the cars' and skid marks' entries for the mirror's own eye: the same draw 0x4430A0 in its
         // pass (`dyn_items`) — the camera's own car is not queued, the others are culled and picked
         // by the mirror's view, their shadows and skid marks pulled toward its eye with its far 65000
@@ -88,33 +115,13 @@ impl App {
             }
             _ => {}
         }
-        // the pass 0x468CA0 draws the scene through the generic 0x468AE0 with the view's own
-        // walk 0x47FB40: the footprint and the distance rule out to `+0x124` = `max(D/3, 50)`
-        // (0x468D3B…0x468D82), the eye and axes the rear build gives
-        // and then, from that walk's own draws, the pass's flares (0x451940, out of the walk's
-        // drawers), the kind-3 systems the walk refreshes (0x450D10 → 0x455150: `+8 = 100`,
-        // `+0x10` the article's `d²` from the *mirror's* eye) and the particle draws 0x455260 /
-        // 0x43F6E0 with the mirror's eye, axes and far 65000 (`Self::effect_items`)
+        // Build flares, particles and streaks only when submitting a new image.
         let mirror_fx = if self.world.is_some() {
             let (forward, right, up) = (view.forward, view.right, view.up);
-            // the mirror's walk is 0x488CC0's next count (0x47FB49): the eighth re-registers
-            self.walk_calls = self.walk_calls.wrapping_add(1);
-            if self.walk_calls & 7 == 0
-                && let Some(w) = self.world.as_mut()
-            {
-                w.reregister_articles();
-            }
-            let mut draws = std::mem::take(&mut self.scratch.mirror_draws);
-            draws.clear();
-            if let Some(w) = self.world.as_ref() {
-                w.article_draws_into(&view, &mut draws);
-            }
-            if let (Some(w), Some(p)) = (self.world.as_ref(), self.track_particles.as_mut()) {
-                p.draw(self.draw_distance, |e| w.effect_run(&draws, e.article, e.part, 3));
-            }
+            let draws = std::mem::take(&mut self.scratch.mirror_draws);
             let (saved_cam, saved_far) = (std::mem::replace(&mut self.camera, cam), std::mem::replace(&mut self.view_far, MIRROR_FAR));
             let mut effects = std::mem::take(&mut self.scratch.effects);
-            self.effect_items(forward, right, up, &draws, false, &mut effects);
+            self.effect_items(EffectView { forward, right, up, seat: None }, &draws, false, &mut effects);
             (self.camera, self.view_far) = (saved_cam, saved_far);
             Some((view, draws, effects))
         } else {
@@ -140,10 +147,11 @@ impl App {
         items.clear();
         let mut effects = Vec::new();
         let mut merged_len = 0;
-        if let (Some(world), Some((_view, draws, fx))) = (&self.world, mirror_fx) {
+        if let (Some(world), Some((_view, mut draws, fx))) = (&self.world, mirror_fx) {
             let sc = &mut self.scratch;
             // the same merge the main pass makes: the mirror's own near/far/rest list, freshly culled from its
             // own eye
+            Self::select_track_detail(&mut draws, nfs_renderer::quest_active());
             world.track_draw_lists_into(&draws, cam.position, &mut sc.mirror_lists);
             nfs_renderer::sort_order(&sc.mirror_lists.near, false, &mut sc.order);
             sc.mirror_merged.clear();
@@ -222,11 +230,17 @@ impl App {
             let fog = |sky: bool| bin.fog_at(sky, mirror_slice, lap).filter(|_| self.ini.fog).map(|(colour, density)| nfs_renderer::Fog { colour, density });
             (scene.sky_fog, scene.fog) = (fog(true), fog(false));
         }
+        #[cfg(feature = "quest")]
+        { scene.mesh_scissor = scissor; }
         if let Some(r) = self.renderer.as_mut() {
             let sky = clear;
             // the mirror's view is type 1, which sets `[0x6115CC]+0x190` (0x43AD4E): no specular
             // or sky-map pass on the cars in it. Its own far plane, 65000 (0x4691D0), scales its
             // depth bias and is the camera's clip
+            #[cfg(feature = "quest")]
+            nfs_renderer::quest_trace::change(|f| {
+                f.mirror_px = scene.mesh_scissor.map_or(w * h, |[_, _, width, height]| width * height);
+            });
             r.set_mirror_view(true);
             self.refl.mirror_tex = Some(r.render_offscreen(&scene, &cam, nfs_renderer::OffscreenSpec { width: w, height: h, reuse: self.refl.mirror_tex, clear_colour: Some(sky), depth_far: Some(MIRROR_FAR) }));
             r.set_mirror_view(false);
