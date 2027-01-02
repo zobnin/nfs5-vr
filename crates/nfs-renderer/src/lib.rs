@@ -126,7 +126,7 @@ pub use mipgen::MipAlpha;
 /// ENHANCEMENT E41: the E2 mip chain generator (levels 1.. of a base image), for the HD textures' own chains
 pub use mipgen::chain as mip_chain;
 pub use mipgen::ALPHA_TEST_REF;
-pub use gpu::{MaterialId, MeshId, OffscreenSpec, ResourceStats, REFL_FACES, REFL_TAN_HALF, STILL_MAX_PIXELS, TextureId, VIEW_FAR, still_size};
+pub use gpu::{MaterialId, MeshId, OffscreenSpec, ResourceStats, REFL_FACES, REFL_TAN_HALF, STILL_MAX_PIXELS, TextureId, VIEW_FAR, device_lost, still_size};
 
 use glam::{Mat4, Vec3};
 

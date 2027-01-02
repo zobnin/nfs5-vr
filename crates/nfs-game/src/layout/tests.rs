@@ -397,6 +397,49 @@ fn a_tab_change_under_way_is_finished_at_once() {
     assert_eq!(outer(&l).current, Some(next));
 }
 
+/// A tab left and opened again shows its page: the original builds the panel's screen afresh (0x4CEA90 → 0x4E1200), so the
+/// panels inside it are open and its own strip is on the button the file selects, whatever was open when it was left.
+#[test]
+fn a_tab_opened_again_shows_its_panels() {
+    let _root = nfs_devdata::need_game!();
+    let Ok(paths) = GamePaths::locate() else { return };
+    let mut r = Renderer::headless((640, 480));
+    let mut l = LayoutScreen::load(&mut r, &paths, "Options").expect("Options.lay");
+    let go = |l: &mut LayoutScreen, r: &mut Renderer, name: &str, nth: usize| {
+        let at = l.flat_index_of(name, nth).expect("the tab");
+        assert!(l.tab_click(r, &paths, at));
+        for _ in 0..120 {
+            l.advance_transition(16);
+        }
+    };
+    let page = |l: &LayoutScreen, name: &str| l.groups[&l.panel_index(name).expect("the panel")].closed.clone();
+    for (tab, panel) in [("ID_TABBUTTON1", "ID_audio_panel"), ("ID_TABBUTTON2", "ID_controllers_panel"), ("ID_TABBUTTON4", "ID_graphics_panel")] {
+        go(&mut l, &mut r, tab, 0);
+        let first = page(&l, panel);
+        let strips = |l: &LayoutScreen| l.tab_strips().into_iter().map(|s| s.current).collect::<Vec<_>>();
+        let tabs = strips(&l);
+        go(&mut l, &mut r, "ID_TABBUTTON3", 0);
+        go(&mut l, &mut r, tab, 0);
+        assert_eq!(page(&l, panel), first, "{panel}");
+        assert_eq!(strips(&l), tabs, "{panel}");
+        assert!(tabs.iter().all(Option::is_some), "{panel}: {tabs:?}");
+    }
+    // the player list opened, the tab left and opened again: the main panel, and the list still opens
+    go(&mut l, &mut r, "ID_TABBUTTON1", 0);
+    let first = page(&l, "ID_audio_panel");
+    l.set_panel(&mut r, &paths, "ID_MAINSCREENPANEL", false);
+    l.set_panel(&mut r, &paths, "ID_PLAYLISTPANEL", true);
+    go(&mut l, &mut r, "ID_TABBUTTON4", 0);
+    go(&mut l, &mut r, "ID_TABBUTTON1", 0);
+    assert_eq!(page(&l, "ID_audio_panel"), first);
+    l.set_panel(&mut r, &paths, "ID_PLAYLISTPANEL", true);
+    for _ in 0..10 {
+        l.advance_transition(16);
+    }
+    let audio = &l.groups[&l.panel_index("ID_audio_panel").unwrap()];
+    assert!(!audio.closed.contains(&audio.panel_index("ID_PLAYLISTPANEL").unwrap()));
+}
+
 /// ENHANCEMENT E53 (ENH-FONT-LIVE): turning E53 on or off rebuilds the letters of the whole screen showing — its background
 /// and every embedded layout (the options' tabs, the enhancement panel's page) as well as its own fonts — so the switch
 /// shows at once everywhere, the same as a screen loaded with the switch already set. Before, only the top screen's own
@@ -446,4 +489,30 @@ fn the_list_scrollbar_is_drawn_after_the_rows() {
     let (top, bottom) = (sprites[track].pos[1], sprites[track].pos[1] + sprites[track].size[1]);
     let last_row = sprites.iter().rposition(|s| s.color[..3] == [0.0, 0.0, 0.0] && s.size[0] > 0.1 && s.pos[1] >= top && s.pos[1] < bottom).expect("a row rule");
     assert!(track > last_row, "the scrollbar track ({track}) is drawn over the rows (last {last_row})");
+}
+
+/// A hidden 3D car widget keeps its car on screen (0x4C0A90 has no hidden test); every other
+/// class stays hidden.
+#[test]
+fn only_the_3d_car_draws_when_hidden() {
+    assert!(draws_when_hidden(WidgetClass::Car3d));
+    for class in [WidgetClass::ScreenFill, WidgetClass::GouraudBox, WidgetClass::Panel, WidgetClass::DeadZone] {
+        assert!(!draws_when_hidden(class), "{class:?}");
+    }
+}
+
+/// The used-car screen's 3D car sits in the embedded `usedcardamage.lay`, so the screen has to
+/// report it with a flat index that routes into that panel; before, `car_3d` only read the
+/// screen's own sections and the car was never loaded.
+#[test]
+fn the_used_car_screen_finds_its_embedded_3d_car() {
+    let _root = nfs_devdata::need_game!();
+    let Ok(paths) = GamePaths::locate() else { return };
+    let mut r = Renderer::headless((640, 480));
+    let l = LayoutScreen::load(&mut r, &paths, "usedcars").expect("usedcars.lay");
+    let cars = l.car_3d();
+    let used: Vec<_> = cars.iter().filter(|w| w.accessor.as_deref() == Some("UsedCar.Car") && w.position_type == 3).collect();
+    assert_eq!(used.len(), 1, "one ID_Used3DCar: {cars:?}");
+    assert!(used[0].index >= l.layout.elements.len(), "it lives in an embedded layout");
+    assert!(l.route(used[0].index).is_some(), "its index routes into that layout");
 }

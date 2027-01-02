@@ -1006,6 +1006,17 @@ mod lamp_tests {
         assert_eq!(lamp_command(3, 2), 3);
     }
 
+    #[test]
+    fn pop_up_lamps_start_at_the_track_level_then_animate_on_toggle() {
+        for (night, level) in [(true, 1.0), (false, 0.0)] {
+            let mut ramp = HeadRamp::at_start(night);
+            assert_eq!(ramp.value(night, 0.0), level);
+            assert_eq!(ramp.value(!night, 100.0), level);
+            assert_eq!(ramp.value(!night, 600.0), 0.5);
+            assert_eq!(ramp.value(!night, 1100.0), 1.0 - level);
+        }
+    }
+
     /// 0x43950E…0x4396A1: a second toggle while the ramp runs changes nothing until the ramp is
     /// done; one after it ramps from where the lamps are.
     #[test]

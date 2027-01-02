@@ -1513,9 +1513,9 @@ impl App {
             self.ff_arm();
         }
         // `Car_init` 0x410C74: the lamp byte `car+0xD87` starts at 3 (the headlights) on a night
-        // track, else 0; the headlights' ramp starts clear (`HeadRamp`)
+        // track, else 0; the headlights' ramp starts at that level (`HeadRamp::at_start`)
         self.lamp_bits = if self.track.is_night() { 3 } else { 0 };
-        self.head_ramp = HeadRamp::default();
+        self.head_ramp = HeadRamp::at_start(self.track.is_night());
         self.hud_hidden = false;
         tracing::info!(pos = ?self.car_pos, "car placed");
         // 0x414E74: step 9 right after `Cars_create`; the HUD factory 0x424460 and the rest of the race
@@ -1555,6 +1555,15 @@ impl App {
             Some(cc) if self.fe0 && cc.len() >= 4 => {
                 let rgb = |c: i64| [(c >> 16) as u8, (c >> 8) as u8, c as u8];
                 Paint { exterior: rgb(cc[0]), stripe1: rgb(cc[1]), stripe2: rgb(cc[2]), interior: rgb(cc[3]), package: self.registry.u32("car[0].stripepackage", 0) }
+            }
+            _ => player_paint,
+        };
+        // TEST GLUE (`NFS_TEST_PAINT=r,g,b`): the player's body in that paint, the catalogue's stripes and interior kept (stills of
+        // the paint and the coat in other colours); unset or malformed = the launch's own colour
+        let player_paint = match nfs_game::config::cfg().nfs_test_paint.as_str().map(|v| v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()).collect::<Vec<_>>()) {
+            Some(c) if c.len() == 3 => {
+                self.paint = [c[0], c[1], c[2]];
+                Paint { exterior: self.paint, ..player_paint }
             }
             _ => player_paint,
         };

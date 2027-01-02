@@ -265,6 +265,7 @@ impl App {
             let point = nfs_game::layout::design_unplace(aspect, u, v);
             self.fe.cursor = Some(point);
             self.fe.pad_target = None;
+            self.fe.pad_return = None;
             self.fe_pointer_moved();
             if self.quest_control_pointer(point, t.click) {
                 return;

@@ -521,6 +521,14 @@ impl ApplicationHandler for App {
                 self.touch_frame(el, _id);
             }
         }
+        // PORT-DEVIATION D76: nothing can be drawn any more: the run ends (saved as a quit does), `main` shows the reason
+        if matches!(event, WindowEvent::RedrawRequested) && nfs_renderer::device_lost() {
+            if !el.exiting() {
+                self.host_quit_save();
+                el.exit();
+            }
+            return;
+        }
         let event_loop = &LoopCtl::real(el);
         self.net_leaving_step();
         if self.idle_movie_due && self.intro.is_none() {
@@ -879,6 +887,7 @@ impl ApplicationHandler for App {
                 }) };
                 // the widgets' side of a pointer move: `fe_pointer_moved` (the pad's virtual pointer runs it too, D54)
                 self.fe.pad_target = None;
+                self.fe.pad_return = None;
                 self.fe_pointer_moved();
             }
             WindowEvent::CursorLeft { .. } => {

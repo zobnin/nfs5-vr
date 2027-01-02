@@ -81,7 +81,7 @@ tar -cf - -C "$NFS5_GAME_PATH" GameData FEData fe.txt version.txt -C "$PWD" enha
 | B | Back or skip the Evolution intro | Headlights |
 | X | Recenter the panel | Recenter the seat while looking forward |
 | Y | Start the selected event when Race is enabled | Return the car to the track |
-| Left and right grips | Previous and next tab | Shift down and up |
+| Left and right grips | Previous and next tab or [actions on a selected part](#parts) | Shift down and up |
 | Right stick click | | Horn |
 | Left Menu | Quit prompt | Pause or resume |
 
@@ -96,6 +96,17 @@ Use the left stick and A or B for the pause menu. New profiles default to automa
 Both triggers give proportional control. A short smoothing filter softens changes in pressure, with a quicker response on the brake and a faster release on both pedals. Steering and menu clicks keep their usual response.
 
 The original game's DirectInput force feedback drives the Touch controllers through OpenXR. Impacts and landings produce brief pulses, weighted toward the side of the impact. Changes in road feedback give a lighter tap. Engine vibration and steering spring forces are omitted on Touch.
+
+### Parts
+
+Use the left stick to highlight a part. The **L** and **R** prompts show what each grip does. Press once per action. The right trigger still clicks the button you point at.
+
+| List | Left grip | Right grip |
+| --- | --- | --- |
+| Car setup | Read the description | Install or uninstall |
+| Parts shop | Read the description | Add a purchase or sale to the shopping list |
+| Advanced repair | Repair | Replace |
+| Shopping or repair list | — | Remove the item |
 
 ## Photo mode
 
@@ -284,4 +295,4 @@ cargo +1.97.1 test --locked -p open-unleashed --features quest --bin open-unleas
 PHYSICS
 ```
 
-These commands run the Rust regression suite. The full comparison used a separate local harness. The [simulation version](../crates/open-unleashed/sim_version.toml) is 18. Mixed-case installations now load the same car, track and tuning tables as the retail disc. Lobby matching requires the same simulation version. An older replay can diverge when the updated physics encounters a corrected branch.
+These commands run the Rust regression suite. The full comparison used a separate local harness. The [simulation version](../crates/open-unleashed/sim_version.toml) is 19. Mixed-case installations now load the same car, track and tuning tables as the retail disc. Lobby matching requires the same simulation version. An older replay can diverge when the updated physics encounters a corrected branch.
