@@ -530,6 +530,11 @@ impl App {
         self.headlight_projector(car_pos, car_rot, local_draw);
         let rear_view = self.input.held(Action::RearView)
             && self.vehicle.is_some();
+        // The mirror and both tracked eyes need the same seat on frame one.
+        #[cfg(feature = "quest")]
+        if self.quest_in_car() {
+            self.quest_prepare_cabin();
+        }
         self.refl.rear_mirror = self.rear_mirror_camera(car_pos, car_rot);
         self.horn_frame();
         // the port's dialogs over the race, after the HUD's own draw
@@ -605,15 +610,16 @@ impl App {
         }
         // ENHANCEMENTS E7 / E31: the photo mode's lens (its depth of field), the replay's lens
         self.photo_scene_fx();
-        // Use the interpolated car frame and the authored seat directly. Keep
+        // Use the interpolated car frame and the measured seat directly. Keep
         // camera lag and scripted look animations out of the tracked view.
         #[cfg(feature = "quest")]
         let slot_camera = self.camera;
         #[cfg(feature = "quest")]
         let flat = self.quest_flat_panel();
         #[cfg(feature = "quest")]
+        let seat = self.quest_driver_offset().map_or(self.camera.position, |offset| car_pos + car_rot * offset);
+        #[cfg(feature = "quest")]
         let flare_seat = self.renderer.as_mut().and_then(|r| {
-            let seat = self.driver_cam.map_or(self.camera.position, |dc| car_pos + car_rot * dc.position);
             let camera = r.quest_camera(seat, car_rot, self.camera.far, flat, self.scene.mirror)?;
             self.camera = camera;
             self.camfx.view = None;
@@ -692,7 +698,7 @@ impl App {
         // Physical mirrors remain active during the start sequence and when the tray is off.
         #[cfg(feature = "quest")]
         if self.quest_in_car() {
-            let height = self.driver_cam.map_or(0.36, |cam| cam.position.y);
+            let height = self.quest_driver_offset().map_or(0.36, |offset| offset.y);
             let position = car_pos + car_rot * Vec3::Y * height;
             return Some(Camera {
                 position, target: position - fwd * 20.0, up: car_rot * Vec3::Y,

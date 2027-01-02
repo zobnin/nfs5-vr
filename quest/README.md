@@ -150,6 +150,10 @@ The Quest default for **Rounded details** is **Soft**. Existing profiles keep th
 
 ## Driving from the cockpit
 
+Sit comfortably, look straight ahead and press **X**. The game centres your eyes behind the steering wheel for the selected body style. OpenXR supplies your eye separation and head movement. Changing the driver skin keeps the same seating position.
+
+The VR camera estimates the eye position of a 1.75 m driver from the model's neutral pose. It uses the belt line as an estimate of hip height and the head shape to locate the eyes, following [UMTRI's driver measurements, figures 6 and 10](https://mreed.umtri.umich.edu/mreed/pubs/Reed_2001%20UMTRI%202001-08%20Head%20Restraint.pdf). The renderer adjusts the result for the steering wheel and windshield. Both police 356s use the 356 B reference pose because their models omit the driver. Cars without the required geometry retain their original camera settings.
+
 On the 356, 356 A and 356 B, the renderer fits the gauge faces and small indicator lights to the selected dashboard when it loads the car. The needles rotate parallel to the dials. This adjustment leaves the original model files and collision geometry intact.
 
 Look to the right of the wheel for the map, speed, gear, race position, lap or route progress and time. The start countdown and wrong-way warning also appear here. The display stays fixed in the car as you turn your head. In the 935 and GT1 the map sits above the statistics to fit beside the door. The cockpit uses the game's free-look setting, which hides the driver's arms to keep the instruments visible. Pausing during a race keeps you in the car.
@@ -179,6 +183,8 @@ NFS5_VR_PREVIEW=1 NFS_RENDER_THREAD=0 cargo run --locked -p open-unleashed --bin
 "$CARGO_TARGET_DIR/debug/open-unleashed" alps 993 --opponents 3 --autotest 15 --follow --record "$PWD/build/quest/auto.csv"
 CHECK
 ```
+
+Add `--nocapture` after `--include-ignored` in the cockpit test to print the eye midpoint for each model, zero-based style and roof setting. The three coordinates are metres right, up and forward from the car's draw origin before race mirroring.
 
 The stereo still uses synthetic eye poses 64 mm apart and asymmetric fields of view. It exercises the cockpit, both texture layers, shared depth buffer and the same per-eye draw code as the headset. Add `NFS5_PREVIEW_YAW=33 NFS5_PREVIEW_PITCH=-9` to look at the dashboard, or `NFS5_PREVIEW_YAW=-42` to inspect the left mirror. Use `NFS5_PREVIEW_ROLL=30` to check the sun against the horizon. All angles are in degrees. To inspect the 356 instruments from the side, use `NFS5_PREVIEW_OFFSET=0.29,-0.09,0.29 NFS5_PREVIEW_YAW=-47 NFS5_PREVIEW_PITCH=-15`. The three offsets are metres right, up and forward from the seat.
 

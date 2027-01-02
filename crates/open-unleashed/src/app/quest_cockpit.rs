@@ -14,6 +14,7 @@ const SIDE_U: [f32; 3] = [0.31, 0.5, 0.69];
 pub(crate) struct Cockpit {
     source: Option<u64>,
     rounding: u8,
+    eye: Option<Vec3>,
     glass: Option<MeshId>,
     glass_triangles: Vec<[Vertex; 3]>,
     glass_region: Option<Region>,
@@ -25,6 +26,12 @@ pub(crate) struct Cockpit {
 }
 
 impl Cockpit {
+    // The physics origin is one body lift above the rendered model. Apply
+    // the shell's scale and reflection to the seat before changing origins.
+    fn eye_offset(&self, mirror: bool, scale: f32, lift: f32) -> Option<Vec3> {
+        Some(self.eye? * cabin_scale(mirror, scale) - Vec3::Y * lift)
+    }
+
     pub(crate) fn end_race(&mut self) {
         // The race capture owns meshes and materials. Offscreen targets
         // (like refl.mirror_tex) live with the renderer and can be reused.
@@ -117,7 +124,54 @@ fn vertex(p: Vec3, uv: [f32; 2], gain: f32) -> Vertex {
 #[derive(Default)]
 struct Layout {
     wheel: Option<(Vec3, Vec3)>,
+    eye: Option<Vec3>,
     surfaces: [Vec<[Vec3; 3]>; 3],
+}
+
+/// Landmarks in the unscaled cabin, measured with the driver sitting straight.
+struct SeatedDriver {
+    hip_y: f32,
+    crown_y: f32,
+    head_back_z: f32,
+}
+
+impl SeatedDriver {
+    fn measure(points: impl Iterator<Item = Vec3> + Clone) -> Option<Self> {
+        // DriverBody2 ends at the belt. Its bottom edge approximates the hip
+        // joint. Restrict the rear extent to the head, above the shoulders.
+        let (lo, hi) = bounds(points.clone());
+        if !(0.65..0.85).contains(&(hi.y - lo.y)) {
+            return None;
+        }
+        let (head, _) = bounds(points.filter(|p| p.y > hi.y - 0.15));
+        Some(Self { hip_y: lo.y, crown_y: hi.y, head_back_z: head.z })
+    }
+
+    fn eye(&self, (lo, hi): (Vec3, Vec3), glass_top: f32) -> Option<Vec3> {
+        // UMTRI-2001-8, figs. 6 and 10. For a 1.75 m driver the eyes are
+        // roughly 645 mm above the hips and 174 mm ahead of the occiput.
+        // Allow 102 mm from crown to eyes in low cabins like the 914.
+        let hub = (lo + hi) * 0.5;
+        let y = (self.hip_y + 0.645).min(self.crown_y - 0.102);
+        let z = self.head_back_z + 0.174;
+        // Incomplete or differently modelled custom cars keep their TPG view.
+        if !hub.is_finite()
+            || !(0.25..0.70).contains(&(hub.z - z))
+            || !(0.10..0.50).contains(&(y - hub.y))
+            || glass_top < hi.y + 0.09
+        {
+            return None;
+        }
+        // Keep the level sightline above the rim and below the windshield
+        // frame. The 550 has very little room between the two. Allow room
+        // to lean forward even in the 914's short driver model.
+        let y = y.min(glass_top - 0.10).max(hi.y + 0.055);
+        Some(Vec3::new(hub.x, y, z.min(hub.z - 0.42)))
+    }
+}
+
+fn cabin_scale(mirror: bool, scale: f32) -> Vec3 {
+    Vec3::new(if mirror { -scale } else { scale }, scale, scale)
 }
 
 // Mirror mounts can face the driver too. The 930 even shares a geometric
@@ -229,6 +283,8 @@ impl Layout {
     // the cabin or its decals, while the wing mirror glass is part of the shell.
     fn from_car(car: &CarAssets, style: &nfs_assets::car::CarStyle, rounding: u8) -> Self {
         let mut layout = Self::default();
+        let mut driver = None;
+        let mut glass_top = 0.0_f32;
         let model_to_body = nfs_game::world::MODEL_TO_BODY;
         let Ok(articles) = car.crp.articles(&car.crp_data) else {
             return layout;
@@ -238,10 +294,33 @@ impl Layout {
                 continue;
             };
             let Some(b) = g.base.as_ref() else { continue };
+            let tr = model_to_body
+                * g.transforms
+                    .iter()
+                    .find(|(i, _)| *i == 1)
+                    .map_or(Mat4::IDENTITY, |t| Mat4::from_cols_array(&t.1));
+            // Use the same unhelmeted reference driver regardless of the
+            // selected skin. Body animation 6 has its neutral pose at frame 2.
+            if g.name.eq_ignore_ascii_case("DriverBody2") {
+                if let Ok(pose) = car.crp.article_geometry_frame_lod(&car.crp_data, &a, 2, 1) {
+                    let points = pose.primitives.iter().flat_map(|p| &p.positions);
+                    driver = SeatedDriver::measure(points.map(|&v| tr.transform_point3(Vec3::from(v))));
+                }
+                continue;
+            }
             if !style.article_enabled(b.tag[0], b.tag[1]) {
                 continue;
             }
             let name = g.name.to_ascii_lowercase();
+            if name.starts_with("interiorglass") {
+                for p in g.primitives.iter().filter(|p| p.lod == 1).flat_map(|p| &p.positions) {
+                    let v = tr.transform_point3(Vec3::from(*p));
+                    if v.z >= 0. {
+                        glass_top = glass_top.max(v.y);
+                    }
+                }
+                continue;
+            }
             let wheel = b.rot_channel == 5 && name.starts_with("steer");
             // The 550's single fender mirror is a flat patch in the exterior decals.
             let fender = name == "decal" && car.model.eq_ignore_ascii_case("550");
@@ -250,11 +329,6 @@ impl Layout {
             if !wheel && !wing && !cabin {
                 continue;
             }
-            let tr = model_to_body
-                * g.transforms
-                    .iter()
-                    .find(|(i, _)| *i == 1)
-                    .map_or(Mat4::IDENTITY, |t| Mat4::from_cols_array(&t.1));
             for part in nfs_assets::mesh::car_article_meshes(&g, 1, &mut 0) {
                 let mesh = part.mesh;
                 let points: Vec<_> = mesh
@@ -323,6 +397,14 @@ impl Layout {
                     }
                 }
             }
+        }
+        // Both police 356s share the 356 B seats and wheel but omit the
+        // driver article. Use the 356 B's neutral landmarks in that cabin.
+        if driver.is_none() && (car.model.eq_ignore_ascii_case("cop356") || car.model.eq_ignore_ascii_case("cop356_german")) {
+            driver = Some(SeatedDriver { hip_y: 0.3317, crown_y: 1.0934, head_back_z: -0.3792 });
+        }
+        if let (Some(driver), Some(wheel)) = (driver, layout.wheel) {
+            layout.eye = driver.eye(wheel, glass_top);
         }
         layout
     }
@@ -456,7 +538,7 @@ impl App {
         cockpit.refresh(self.refl.mirror_tex.is_some())
     }
 
-    fn quest_prepare_cabin(&mut self) {
+    pub(crate) fn quest_prepare_cabin(&mut self) {
         let Some(model) = self.car_model.as_ref() else { return };
         let rounding = self.enh.level(nfs_renderer::E42);
         if self.touch.cockpit.display.is_some() && self.touch.cockpit.source == model.source_id() && self.touch.cockpit.rounding == rounding {
@@ -464,10 +546,11 @@ impl App {
         }
         let style = CarModel::model_style(&self.car, self.track.is_night(), Some(self.race_roof()), self.skidpad_rule());
         let layout = Layout::from_car(&self.car, &style, rounding);
-        let seat = self.driver_cam.map_or(Vec3::new(-0.33, 1., -0.16), |cam| {
+        let seat = layout.eye.or_else(|| {
+            let cam = self.driver_cam?;
             let cam = if self.mirror { cam.mirrored() } else { cam };
-            cam.position + Vec3::Y * self.vehicle.as_ref().map_or(0., |v| v.body_lift)
-        });
+            Some(cam.position + Vec3::Y * self.vehicle.as_ref().map_or(0., |v| v.body_lift))
+        }).unwrap_or(Vec3::new(-0.33, 1., -0.16));
         let panel = layout.dashboard(seat);
         let glass = layout.mirrors(seat);
         let Some(r) = self.renderer.as_mut() else { return };
@@ -477,6 +560,7 @@ impl App {
         }
         c.source = model.source_id();
         c.rounding = rounding;
+        c.eye = layout.eye;
         c.reset_capture();
         c.glass_triangles = glass
             .vertices
@@ -490,12 +574,22 @@ impl App {
         tracing::info!(model=%self.car.model,mirrors=?layout.surfaces.each_ref().map(Vec::len),seat=?seat,wheel=?layout.wheel,"Quest cabin");
     }
 
+    /// Keep the flat camera and replay data unchanged.
+    pub(crate) fn quest_driver_offset(&self) -> Option<Vec3> {
+        if self.quest_in_car()
+            && let (Some(model), Some(v)) = (&self.car_model, &self.vehicle)
+            && let Some(offset) = self.touch.cockpit.eye_offset(self.mirror, model.scale, v.body_lift)
+        {
+            return Some(offset);
+        }
+        self.driver_cam.map(|cam| cam.position)
+    }
+
     pub(crate) fn quest_draw_cabin(&mut self, origin: Vec3, rotation: Quat) {
-        self.quest_prepare_cabin();
         let Some(model) = self.car_model.as_ref() else { return };
         // Match the shell's scale. In a mirrored race the view also flips X,
         // so the text stays readable and the display stays on the right.
-        let scale = Vec3::new(if self.mirror { -1. } else { 1. }, 1., 1.) * model.scale;
+        let scale = cabin_scale(self.mirror, model.scale);
         let pose = Mat4::from_scale_rotation_translation(scale, rotation, origin);
         let Some(r) = self.renderer.as_mut() else { return };
         let c = &mut self.touch.cockpit;
@@ -640,6 +734,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_driver_uses_the_head_not_a_protruding_shoulder() {
+        let points = [
+            Vec3::new(-0.35, 0.40, -0.20), // belt
+            Vec3::new(-0.54, 0.94, -0.46), // shoulder
+            Vec3::new(-0.35, 1.08, -0.33), // back of head
+            Vec3::new(-0.35, 1.16, -0.25), // crown
+        ];
+        let wheel = (Vec3::new(-0.56, 0.56, 0.27), Vec3::new(-0.16, 0.96, 0.39));
+        let driver = SeatedDriver::measure(points.into_iter()).unwrap();
+        let eye = driver.eye(wheel, 1.23).unwrap();
+        assert!(eye.abs_diff_eq(Vec3::new(-0.36, 1.045, -0.156), 1e-5));
+        assert!(driver.eye(wheel, 0.).is_none());
+        assert!(SeatedDriver::measure(points[2..].iter().copied()).is_none());
+    }
+
+    #[test]
+    fn eye_follows_the_cabin_when_scaled_mirrored_or_lifted() {
+        let eye = Vec3::new(0.31, 0.81, 0.17);
+        let mut cockpit = Cockpit { eye: Some(eye), ..Default::default() };
+        for (scale, lift) in [(1., 0.51), (1., 0.64), (0.4, 0.204)] {
+            for mirror in [false, true] {
+                let offset = cockpit.eye_offset(mirror, scale, lift).unwrap();
+                let position = offset + Vec3::Y * lift;
+                let x = if mirror { -eye.x } else { eye.x };
+                assert!(position.abs_diff_eq(Vec3::new(x, eye.y, eye.z) * scale, 1e-6));
+            }
+        }
+        cockpit.end_race();
+        assert_eq!(cockpit.eye_offset(false, 1., 0.5), None);
+    }
 
     #[test]
     fn mirror_visibility_checks_both_eyes_and_intersecting_triangles() {
@@ -809,15 +935,24 @@ mod tests {
         ] {
             let mut car = CarAssets::load_in(&dir, name).unwrap();
             let variants = car.tpg.sections.iter().filter(|s| s.name.to_ascii_lowercase().starts_with("style")).count().max(1);
-            let lift = nfs_game::world::car_body(&car, false, 0).1.y;
             for style_index in 0..variants {
                 car.style_index = style_index;
-                let seat = nfs_assets::car::DriverCam::from_tpg(&car.tpg, style_index).unwrap().position + Vec3::Y * lift;
                 for roof in [0, 1] {
                     let style = CarModel::model_style(&car, false, Some(roof), None);
+                    let mut reference = None;
                     for level in [0, 1, 2] {
                         let layout = Layout::from_car(&car, &style, level);
                         let info = format!("{name} style {style_index}, roof {roof}, level {level}");
+                        let seat = layout.eye.unwrap_or_else(|| panic!("{info}: missing driver position"));
+                        let (lo, hi) = layout.wheel.unwrap();
+                        let hub = (lo + hi) * 0.5;
+                        assert_eq!(seat.x > 0., matches!(name, "gt1" | "935"), "{info}");
+                        assert!((seat.x - hub.x).abs() < 0.001 && seat.y > hi.y + 0.05, "{info}: {seat:?}");
+                        assert!((0.41..0.55).contains(&(hub.z - seat.z)), "{info}: {seat:?}");
+                        assert_eq!(seat, *reference.get_or_insert(seat), "{info}: rounding moved driver");
+                        if level == 0 {
+                            println!("eye {name} {style_index} {roof} {:.4} {:.4} {:.4}", seat.x, seat.y, seat.z);
+                        }
                         if matches!(name, "gt1" | "930" | "944") {
                             assert!(!layout.surfaces[0].is_empty() && !layout.surfaces[2].is_empty(), "{info}: missing wing");
                         }
@@ -877,9 +1012,7 @@ mod tests {
                     assert!(hi.x - lo.x > 0.09 && lo.y > 0.82 && hi.z < 0.25, "356 A at level {level}: {lo}..{hi}");
                 }
             }
-            let seat = nfs_assets::car::DriverCam::from_tpg(&car.tpg, car.style_index)
-                .unwrap()
-                .position + Vec3::Y * nfs_game::world::car_body(&car, false, 0).1.y;
+            let seat = layout.eye.expect("measured eye");
             let glass = layout.mirrors(seat);
             println!(
                 "{} {:?} faces, {} glass vertices",
