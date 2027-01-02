@@ -8,6 +8,8 @@ The APK includes the engine and launcher. The original PC game files are require
 
 [Graphics and cockpit](#graphics-and-cockpit) · [Install](#install) · [Touch controls](#touch-controls) · [Display settings](#display-settings) · [Performance](#performance-on-quest-2) · [Physics](#driving-physics) · [Build and test](#build-and-test)
 
+<a href="https://buymeacoffee.com/zobnin"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="40"></a>
+
 ## Graphics and cockpit
 
 ### Original graphics
