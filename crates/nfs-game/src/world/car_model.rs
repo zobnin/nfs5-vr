@@ -217,19 +217,30 @@ fn plane_vertex_color(p: [f32; 4], alpha: f32) -> Option<[f32; 4]> {
     Some([8.0 + x, y, p[3], alpha])
 }
 
-/// The planes of a mesh's own triangles, one per vertex, as `$n` holds them (`n` out of the front face, `n · p = d`) - for the refined
-/// siblings (ENHANCEMENT E42), which have no stream of their own.
+/// One plane per face of an expanded triangle list, repeated at all three corners as in `$n`.
 fn own_planes(m: &MeshData) -> Vec<[f32; 4]> {
-    let mut out = vec![[0.0; 4]; m.vertices.len()];
-    for t in m.indices.chunks_exact(3) {
-        let p = |k: usize| Vec3::from(m.vertices[t[k] as usize].position);
+    debug_assert!(m.indices.iter().copied().eq(0..m.vertices.len() as u32));
+    let mut out = Vec::with_capacity(m.vertices.len());
+    for t in m.vertices.chunks_exact(3) {
+        let p = |k: usize| Vec3::from(t[k].position);
         // the emitted triangle is counter-clockwise from its front
         let n = (p(1) - p(0)).cross(p(2) - p(0)).normalize_or_zero();
-        for &i in t {
-            out[i as usize] = [n.x, n.y, n.z, n.dot(p(0))];
-        }
+        out.extend([[n.x, n.y, n.z, n.dot(p(0))]; 3]);
     }
     out
+}
+
+/// E42 shares vertices within each curved patch. A crushed vertex carries just one face's
+/// culling plane, so sharing it can send only part of a triangle to the shader's clip point.
+/// Expand one-sided crushable parts once, before upload, keeping the damage streams in sync.
+fn refined_crush_planes(m: &mut MeshData, delta: &mut Vec<[f32; 3]>, zone: &mut Vec<u8>) -> Vec<[f32; 4]> {
+    m.vertices = m.indices.iter().map(|&i| m.vertices[i as usize]).collect();
+    *delta = m.indices.iter().map(|&i| delta[i as usize]).collect();
+    *zone = m.indices.iter().map(|&i| zone[i as usize]).collect();
+    for (i, index) in m.indices.iter_mut().enumerate() {
+        *index = i as u32;
+    }
+    own_planes(m)
 }
 
 /// `0x5B35AC` / `0x5B35D4`: the caps 0x4382E0 puts on each zone's damage, × 100 — every zone 1 on
@@ -1670,14 +1681,17 @@ impl CarAccum {
                 r.upload_mesh(&mesh)
             };
             let mut round_part: Option<DeformPart> = None;
-            if let Some((rm, rc)) = refined_twin {
+            if let Some((mut rm, mut rc)) = refined_twin {
+                let planes = match &mut rc {
+                    Some((delta, zone)) if tests_planes => refined_crush_planes(&mut rm, delta, zone),
+                    _ => Vec::new(),
+                };
                 let rid = r.upload_mesh(&rm);
                 if !twins_only {
                     r.set_mesh_twin(id, Some(rid));
                 }
                 round_static.push((id, rid));
                 if let Some((delta, zone)) = rc {
-                    let planes = if tests_planes { own_planes(&rm) } else { Vec::new() };
                     round_part = Some(DeformPart { mesh: rid, base: rm.vertices, indices: rm.indices, delta, zone, planes, past_half: false });
                 }
             }
@@ -3047,6 +3061,33 @@ mod driver_tests {
         f[4] = 1.0;
         assert!(part.crushed(&f, false).iter().all(|o| o.color == [1.0; 4] && o.position == [1.0, 2.0, 3.5]));
         assert!(part.crushed(&f, true).iter().all(|o| plane_of_color(o.color) == [0.0, 0.0, 1.0, 3.0] && o.position == [1.0, 2.0, 3.5]));
+    }
+
+    #[test]
+    fn refined_damage_culls_whole_triangles_across_a_shared_edge() {
+        // Two faces of a rounded part, one facing +Z and one +Y. The eye can see just one.
+        let positions = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mut mesh = MeshData {
+            vertices: positions.map(|p| Vertex { position: p.to_array(), color: [1.0; 4], normal: [0.0; 3], uv: [0.0; 2] }).to_vec(),
+            indices: vec![0, 1, 2, 1, 0, 3],
+        };
+        let mut delta = vec![[0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3], [0.0; 3]];
+        let mut zone = vec![0, 1, 2, 3];
+        let planes = refined_crush_planes(&mut mesh, &mut delta, &mut zone);
+        let part = DeformPart { mesh: Default::default(), base: mesh.vertices, indices: mesh.indices, delta, zone, planes, past_half: false };
+        let mut f = [0.0; 10];
+        f[0] = 1.0;
+        f[1] = 0.5;
+        let v = part.crushed(&f, true);
+        let expected = [[0.1, 0.0, 0.0], [1.0, 0.1, 0.0], Vec3::Y.to_array(), Vec3::Z.to_array()];
+        for (i, source) in part.indices.iter().zip([0, 1, 2, 1, 0, 3]) {
+            assert_eq!(v[*i as usize].position, expected[source]);
+        }
+        for (t, normal) in part.indices.chunks_exact(3).zip([Vec3::Z, Vec3::Y]) {
+            for &i in t {
+                assert_eq!(plane_of_color(v[i as usize].color), normal.extend(0.0).to_array());
+            }
+        }
     }
 
     /// `$n` on the shipped cars, laid out as the drawn meshes: `n . p = d` at each vertex, and the plane faces the way the triangle does.
